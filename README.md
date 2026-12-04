@@ -199,7 +199,7 @@ Supported Slurm annotations:
 | `nersc.slurm/constraint` | `#SBATCH --constraint`; omitted by default. |
 | `nersc.slurm/account` | `#SBATCH --account`; omitted by default. The provider also sends this value as the Superfacility API job `project`. |
 | `nersc.slurm/workdir` | `#SBATCH --chdir`; defaults to the pod's scratch directory when `nersc.sf/scratchBase` is a concrete absolute path. The provider creates that directory before submission because Slurm applies `--chdir` before the batch script runs. |
-| `nersc.slurm/output` | `#SBATCH --output`; defaults to `<pod name>.out`, relative to the work directory. |
+| `nersc.slurm/output` | `#SBATCH --output`; defaults to `<pod name>.out`, relative to the work directory. Slurm filename patterns such as `%x-%j.out` are rejected, because the log fallback cannot resolve them. |
 
 Invalid annotation values fail pod submission before the Slurm job is created.
 

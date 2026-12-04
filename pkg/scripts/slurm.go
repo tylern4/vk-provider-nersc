@@ -202,6 +202,13 @@ func slurmOptionsFromPod(pod *corev1.Pod) (slurmOptions, error) {
 	if opts.Output, err = safeStringAnnotation(pod, annotationOutput, opts.Output, safeSlurmValuePattern); err != nil {
 		return slurmOptions{}, err
 	}
+	// Slurm expands filename patterns such as %x-%j in --output, but the
+	// provider cannot resolve them: OutputPathForPod would return the literal
+	// pattern and the SFAPI log fallback would look for a file that never
+	// exists. Reject them until the fallback can expand them from job metadata.
+	if strings.Contains(opts.Output, "%") {
+		return slurmOptions{}, fmt.Errorf("%s does not support Slurm filename patterns such as %%x-%%j, got %q", annotationOutput, opts.Output)
+	}
 	return opts, nil
 }
 
@@ -328,6 +335,10 @@ func annotationValue(pod *corev1.Pod, key string) string {
 	return strings.TrimSpace(pod.Annotations[key])
 }
 
+// OutputPathForPod returns the path of the Slurm --output file for pod,
+// resolved against nersc.slurm/workdir when the output is relative. Filename
+// patterns are rejected at submission by slurmOptionsFromPod, so the result is
+// always a literal path.
 func OutputPathForPod(pod *corev1.Pod) string {
 	if pod == nil {
 		return ""

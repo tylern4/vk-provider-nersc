@@ -448,6 +448,49 @@ func TestSlurmWorkDirRendersChdirDirective(t *testing.T) {
 	}
 }
 
+func TestSlurmOutputAnnotationRejectsFilenamePatterns(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pattern-output",
+			Annotations: map[string]string{
+				"nersc.slurm/output": "%x-%j.out",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "image"}},
+		},
+	}
+
+	if _, err := PodToSlurmPodmanWithVolumes(pod, nil); err == nil || !strings.Contains(err.Error(), "nersc.slurm/output") {
+		t.Fatalf("error = %v, want output pattern validation error", err)
+	}
+	if _, err := PodToSlurmPodmanMultiWithVolumes(pod, nil); err == nil || !strings.Contains(err.Error(), "nersc.slurm/output") {
+		t.Fatalf("multi-container error = %v, want output pattern validation error", err)
+	}
+}
+
+func TestSlurmOutputAnnotationAcceptsLiteralPath(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "literal-output",
+			Annotations: map[string]string{
+				"nersc.slurm/output": "logs/slurm.out",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "image"}},
+		},
+	}
+
+	script, err := PodToSlurmPodmanWithVolumes(pod, nil)
+	if err != nil {
+		t.Fatalf("PodToSlurmPodmanWithVolumes returned error: %v", err)
+	}
+	if !strings.Contains(script, "#SBATCH --output=logs/slurm.out") {
+		t.Fatalf("script missing literal --output directive:\n%s", script)
+	}
+}
+
 func TestOutputPathForPodAbsoluteOutput(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

@@ -52,6 +52,8 @@ Optional environment variables:
   GLOBUS_TOKEN_MODE       refresh or bearer (default: refresh)
   WORKFLOW_IMAGE          Container image (default: docker.io/library/alpine:3.20)
   WORKFLOW_TIMEOUT        Polling timeout in seconds (default: 1800)
+  POD_DELETE_TIMEOUT      Seconds to wait for the Pod to be deleted before the
+                          temporary Secrets are removed (default: 300)
   KEEP_RESOURCES          Set to 1 to retain the Pod and temporary Secrets
   SLURM_CONSTRAINT        Slurm constraint (--constraint directive, default: cpu)
   SLURM_QOS               Slurm QOS (--qos directive, optional)
@@ -193,6 +195,7 @@ GLOBUS_STORAGE_DB=${GLOBUS_STORAGE_DB:-"${HOME}/.globus/cli/storage.db"}
 GLOBUS_TOKEN_MODE=${GLOBUS_TOKEN_MODE:-refresh}
 WORKFLOW_IMAGE=${WORKFLOW_IMAGE:-docker.io/library/alpine:3.20}
 WORKFLOW_TIMEOUT=${WORKFLOW_TIMEOUT:-1800}
+POD_DELETE_TIMEOUT=${POD_DELETE_TIMEOUT:-300}
 KEEP_RESOURCES=${KEEP_RESOURCES:-0}
 SLURM_CONSTRAINT=${SLURM_CONSTRAINT:-cpu}
 SLURM_QOS=${SLURM_QOS:-}
@@ -215,6 +218,7 @@ globus_input_re="^globus://${uuid_pattern}/[^?#]+$"
 [[ $VK_NODE_NAME =~ ^[A-Za-z0-9]([-A-Za-z0-9.]*[A-Za-z0-9])?$ ]] || die "VK_NODE_NAME is not valid"
 [[ $WORKFLOW_IMAGE =~ ^[A-Za-z0-9._/@:-]+$ ]] || die "WORKFLOW_IMAGE contains unsupported characters"
 [[ $WORKFLOW_TIMEOUT =~ ^[0-9]+$ && $WORKFLOW_TIMEOUT -gt 0 ]] || die "WORKFLOW_TIMEOUT must be a positive integer"
+[[ $POD_DELETE_TIMEOUT =~ ^[0-9]+$ && $POD_DELETE_TIMEOUT -gt 0 ]] || die "POD_DELETE_TIMEOUT must be a positive integer"
 [[ $KEEP_RESOURCES == 0 || $KEEP_RESOURCES == 1 ]] || die "KEEP_RESOURCES must be 0 or 1"
 [[ $GLOBUS_TOKEN_MODE == "refresh" || $GLOBUS_TOKEN_MODE == "bearer" ]] ||
   die "GLOBUS_TOKEN_MODE must be refresh or bearer"
@@ -267,9 +271,20 @@ cleanup() {
     "${workflow_tmp}/auth-header" "${workflow_tmp}/output-log.json"
   rmdir "$workflow_tmp" 2>/dev/null
   if [[ $k8s_created -eq 1 && $KEEP_RESOURCES != 1 ]]; then
-    kubectl delete pod "$pod_name" -n "$KUBE_NAMESPACE" --ignore-not-found --wait=false >/dev/null
-    kubectl delete secret "$sfapi_secret" "$globus_secret" -n "$KUBE_NAMESPACE" \
-      --ignore-not-found --wait=false >/dev/null
+    # The provider resolves the SFAPI Secret while it cancels the Slurm job in
+    # DeletePod, so the credentials have to outlive the Pod. Wait for the Pod to
+    # be gone before deleting the Secrets; if that is not confirmed, retain them
+    # rather than risking an uncancelled queued or running job.
+    if kubectl delete pod "$pod_name" -n "$KUBE_NAMESPACE" --ignore-not-found \
+      --timeout="${POD_DELETE_TIMEOUT}s" >/dev/null 2>&1; then
+      kubectl delete secret "$sfapi_secret" "$globus_secret" -n "$KUBE_NAMESPACE" \
+        --ignore-not-found --wait=false >/dev/null 2>&1 ||
+        echo "warning: could not delete Secrets $sfapi_secret, $globus_secret" >&2
+    else
+      echo "warning: Pod $KUBE_NAMESPACE/$pod_name was not confirmed deleted" >&2
+      echo "warning: retained Secrets $sfapi_secret and $globus_secret so the provider can" >&2
+      echo "warning: cancel the Slurm job; delete them once the Pod and job are gone" >&2
+    fi
   elif [[ $k8s_created -eq 1 ]]; then
     echo "Retained Pod $KUBE_NAMESPACE/$pod_name and Secrets $sfapi_secret, $globus_secret" >&2
   fi
