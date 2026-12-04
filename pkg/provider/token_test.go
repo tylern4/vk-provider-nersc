@@ -152,49 +152,34 @@ func TestSecretTokenResolverReadsRawBearerTokenSecret(t *testing.T) {
 	}
 }
 
-func TestSecretTokenResolverReadsSFAPIBearerTokenKeys(t *testing.T) {
-	tests := []struct {
-		name string
-		key  string
-	}{
-		{name: "bearer token", key: defaultBearerTokenSecretKey},
-		{name: "deprecated token key", key: legacyTokenSecretKey},
+func TestSecretTokenResolverReadsSFAPIBearerTokenKey(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "sfapi-bearer", Namespace: "workloads"},
+		Data:       map[string][]byte{defaultBearerTokenSecretKey: []byte(" sfapi-access-token ")},
+	})
+	resolver := NewSecretTokenResolver(client.CoreV1())
+	resolver.tokenSourceFactory = func(string, []byte, string) (bearerTokenSource, error) {
+		t.Fatal("client credential token source should not be created")
+		return nil, nil
 	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "demo", Namespace: "workloads",
+		Annotations: map[string]string{annotationCredentialSecretName: "sfapi-bearer"},
+	}}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := fake.NewSimpleClientset(&corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: "sfapi-bearer", Namespace: "workloads"},
-				Data:       map[string][]byte{tt.key: []byte(" sfapi-access-token ")},
-			})
-			resolver := NewSecretTokenResolver(client.CoreV1())
-			resolver.tokenSourceFactory = func(string, []byte, string) (bearerTokenSource, error) {
-				t.Fatal("client credential token source should not be created")
-				return nil, nil
-			}
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Name: "demo", Namespace: "workloads",
-				Annotations: map[string]string{annotationCredentialSecretName: "sfapi-bearer"},
-			}}
-
-			token, err := resolver.TokenForPod(context.Background(), pod)
-			if err != nil {
-				t.Fatalf("TokenForPod returned error: %v", err)
-			}
-			if token != "sfapi-access-token" {
-				t.Fatalf("token = %q", token)
-			}
-		})
+	token, err := resolver.TokenForPod(context.Background(), pod)
+	if err != nil {
+		t.Fatalf("TokenForPod returned error: %v", err)
+	}
+	if token != "sfapi-access-token" {
+		t.Fatalf("token = %q", token)
 	}
 }
 
-func TestSecretTokenResolverPrefersBearerTokenOverDeprecatedTokenKey(t *testing.T) {
+func TestSecretTokenResolverRejectsRemovedTokenKey(t *testing.T) {
 	client := fake.NewSimpleClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "sf-job-token", Namespace: "workloads"},
-		Data: map[string][]byte{
-			defaultBearerTokenSecretKey: []byte("bearer-token"),
-			legacyTokenSecretKey:        []byte("legacy-token"),
-		},
+		Data:       map[string][]byte{removedTokenSecretKey: []byte("legacy-token")},
 	})
 	resolver := NewSecretTokenResolver(client.CoreV1())
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -202,12 +187,9 @@ func TestSecretTokenResolverPrefersBearerTokenOverDeprecatedTokenKey(t *testing.
 		Annotations: map[string]string{annotationTokenSecretName: "sf-job-token"},
 	}}
 
-	token, err := resolver.TokenForPod(context.Background(), pod)
-	if err != nil {
-		t.Fatalf("TokenForPod returned error: %v", err)
-	}
-	if token != "bearer-token" {
-		t.Fatalf("token = %q, want bearer-token", token)
+	_, err := resolver.TokenForPod(context.Background(), pod)
+	if err == nil || !strings.Contains(err.Error(), `"token"`) || !strings.Contains(err.Error(), defaultBearerTokenSecretKey) {
+		t.Fatalf("error = %v, want migration hint pointing at bearer_token", err)
 	}
 }
 

@@ -18,16 +18,16 @@ const (
 	annotationCredentialSecretName = "nersc.sf/credentialSecretName"
 	annotationCredentialSecretKey  = "nersc.sf/credentialSecretKey"
 
-	defaultCredentialSecretKey = "sf_api.json"
-	defaultClientIDSecretKey   = "client_id"
-	defaultJWKSecretKey        = "jwk"
-	defaultSecretJWKKey        = "secret"
-
+	defaultCredentialSecretKey  = "sf_api.json"
+	defaultClientIDSecretKey    = "client_id"
+	defaultJWKSecretKey         = "jwk"
+	defaultSecretJWKKey         = "secret"
 	defaultBearerTokenSecretKey = "bearer_token"
 
-	// legacyTokenSecretKey is the deprecated implicit raw-token key, still
-	// checked after defaultBearerTokenSecretKey for pre-bearer_token Secrets.
-	legacyTokenSecretKey = "token"
+	// removedTokenSecretKey held raw bearer tokens before the key was renamed.
+	// It is not read, only named in the error below so old Secrets fail with a
+	// migration hint instead of a missing-client-credential error.
+	removedTokenSecretKey = "token"
 )
 
 type bearerTokenSource interface {
@@ -256,11 +256,11 @@ func bearerTokenFromSecret(secret *corev1.Secret, requestedKey string) (string, 
 	if data, ok := secret.Data[defaultBearerTokenSecretKey]; ok {
 		return validateBearerToken(secret, defaultBearerTokenSecretKey, string(data))
 	}
-	// Deprecated: the implicit raw-token key before bearer_token. Pods using the
-	// legacy nersc.sf/tokenSecretName annotation relied on this, so keep it as a
-	// fallback instead of failing with a client-credential error.
-	if data, ok := secret.Data[legacyTokenSecretKey]; ok {
-		return validateBearerToken(secret, legacyTokenSecretKey, string(data))
+	if _, ok := secret.Data[removedTokenSecretKey]; ok {
+		return "", true, fmt.Errorf(
+			"Superfacility token secret %s/%s stores the token under the removed key %q; move it to %q",
+			secret.Namespace, secret.Name, removedTokenSecretKey, defaultBearerTokenSecretKey,
+		)
 	}
 	return "", false, nil
 }
