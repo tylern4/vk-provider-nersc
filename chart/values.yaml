@@ -43,7 +43,8 @@ statefulset:
   transferMode: globus
   scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
   globusCredentialSecretName: globus-client
-  globusCredentialSecretKey: globus.json
+  # Empty reads separate client_id/client_secret keys, or globus.json when present.
+  globusCredentialSecretKey: ""
   globusStagingCollectionID: nersc-collection-id
   globusScope: ""
   inputSource: "globus://source-collection-id/path/to/data"

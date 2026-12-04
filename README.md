@@ -478,7 +478,7 @@ In SFAPI mode, `inputSource` and `outputDest` are paths under `SFAPI_TRANSFER_LO
 | `nersc.sf/outputVolume` | Required for output staging with multiple volumes | Volume name whose scratch path should supply staged output. |
 | `nersc.sf/stageVolume` | No | Shared fallback volume name for both input and output staging. If omitted with one volume, that volume is used. If omitted with no volumes, the pod scratch base is used. |
 | `globus.api/credentialSecretName` | Required for Globus staging | Workload-namespaced Secret containing client credentials, an access/bearer token, or a refresh token. |
-| `globus.api/credentialSecretKey` | No | JSON key containing Globus credentials; defaults to `globus.json`. Separate `client_id`, `client_secret`, `bearer_token`, and `refresh_token` keys are supported. |
+| `globus.api/credentialSecretKey` | No | Secret key holding Globus credential JSON. If unset, `globus.json` is read when present, otherwise separate `client_id`, `client_secret`, `bearer_token`, and `refresh_token` keys are used. |
 | `globus.api/inputSource` | No | `globus://<collection-uuid>/<collection-relative-path>` source for stage-in. |
 | `globus.api/outputDest` | Required for Globus stage-out | `globus://<collection-uuid>/<collection-relative-path>` destination. |
 | `globus.api/stagingCollectionID` | Required for Globus staging | Globus collection UUID exposing `nersc.sf/scratchBase`. |

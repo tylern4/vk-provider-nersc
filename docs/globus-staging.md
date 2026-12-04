@@ -10,7 +10,7 @@ The provider supports three authentication methods: an existing Transfer API bea
 
 Register a confidential Globus application, create a client secret, and grant its client identity (`<client-id>@clients.auth.globus.org`) access to both collections and filesystem paths used by the transfer.
 
-Create a workload-namespaced Secret in either supported format:
+Create a workload-namespaced Secret:
 
 ```yaml
 apiVersion: v1
@@ -19,14 +19,11 @@ metadata:
   name: globus-client
 type: Opaque
 stringData:
-  globus.json: |
-    {
-      "client_id": "<globus-client-id>",
-      "client_secret": "<globus-client-secret>"
-    }
+  client_id: "<globus-client-id>"
+  client_secret: "<globus-client-secret>"
 ```
 
-The Secret may instead contain separate `client_id` and `client_secret` keys. Access tokens obtained from Globus Auth are cached in memory until shortly before expiry.
+The same values may instead be stored as JSON under `globus.json`. Set `globus.api/credentialSecretKey` only when the JSON lives under another key; pinning a key disables the separate-key fallback. Access tokens obtained from Globus Auth are cached in memory until shortly before expiry.
 
 ### Bearer token
 
@@ -106,7 +103,7 @@ After the Slurm job succeeds, VK submits the output transfer and keeps the pod i
 | Annotation | Required | Description |
 | --- | --- | --- |
 | `globus.api/credentialSecretName` | For Globus staging | Secret containing client credentials, a bearer token, or a refresh token. |
-| `globus.api/credentialSecretKey` | No | JSON credential key; defaults to `globus.json`. If absent, separate `client_id`, `client_secret`, `bearer_token`, and `refresh_token` keys are read. |
+| `globus.api/credentialSecretKey` | No | Secret key holding Globus credential JSON. If unset, `globus.json` is read when present, otherwise separate `client_id`, `client_secret`, `bearer_token`, and `refresh_token` keys are used. |
 | `globus.api/inputSource` | For stage-in | `globus://<collection-uuid>/<collection-relative-path>`. |
 | `globus.api/outputDest` | When stage-out is enabled | `globus://<collection-uuid>/<collection-relative-path>`. |
 | `globus.api/stagingCollectionID` | For Globus staging | Globus collection UUID exposing the concrete NERSC scratch path. |
