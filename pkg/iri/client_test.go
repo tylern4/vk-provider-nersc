@@ -1129,3 +1129,23 @@ func TestFilesystemResourcesEmptyBodyAndFallbackStatusCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveScratchBaseRejectsNumericUIDFromWhoAmIFallback(t *testing.T) {
+	svc, _ := newTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/filesystem/resources":
+			writeJSON(t, w, http.StatusOK, testFilesystemResources)
+		case "/api/v2/storage/locations/43d8f6c0-f900-48ce-b267-73714103f4ac":
+			writeJSON(t, w, http.StatusNotImplemented, Problem{Status: 501, Title: "Not Implemented"})
+		case "/api/v2/account/whoami":
+			writeJSON(t, w, http.StatusOK, WhoAmI{Username: "12345"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	_, err := svc.Client("tok").ResolveScratchBase(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "numeric UID") {
+		t.Fatalf("ResolveScratchBase error = %v, want numeric UID error", err)
+	}
+}

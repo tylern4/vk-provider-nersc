@@ -426,11 +426,26 @@ func (c *Client) ResolveScratchBase(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve scratch base via whoami fallback: %w", err)
 	}
+	if isNumericIdentifier(username) {
+		return "", fmt.Errorf("resolve scratch base: storage/locations was unavailable and whoami returned numeric UID %q instead of a POSIX username; set nersc.iri/scratchBase or IRI_SCRATCH_BASE", username)
+	}
 	resolved := fmt.Sprintf("/pscratch/sd/%c/%s/vk-provider-nersc", username[0], username)
 	if c.service != nil {
 		c.service.setScratchPath(cacheKey, resolved)
 	}
 	return resolved, nil
+}
+
+func isNumericIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func pickWritableScratchRoot(instances []StorageInstance) string {
