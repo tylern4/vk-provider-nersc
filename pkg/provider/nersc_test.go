@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -407,6 +408,56 @@ func TestGetPodLogsFollowWaitsForTerminalJobLogs(t *testing.T) {
 	}
 	if string(data) != "followed logs\n" {
 		t.Fatalf("logs = %q, want followed logs newline", data)
+	}
+}
+
+func TestGetPodLogsFollowFallsBackToOutputFileDownload(t *testing.T) {
+	outputPath := "/pscratch/sd/a/alice/demo/demo.out"
+	client := &fakeJobClient{
+		submitJobID:   "job-1",
+		statusByJob:   map[string]string{"job-1": "running"},
+		logsErr:       fmt.Errorf("SFAPI sacct logs unavailable"),
+		downloadFiles: map[string][]byte{outputPath: []byte("line1\nline2\nline3\n")},
+	}
+	provider := newTestProvider(client)
+	provider.SetLogPollInterval(10 * time.Millisecond)
+
+	pod := testPod()
+	pod.Annotations[annotationScratchBase] = "/pscratch/sd/a/alice"
+	if err := provider.CreatePod(context.Background(), pod); err != nil {
+		t.Fatalf("CreatePod returned error: %v", err)
+	}
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		client.mu.Lock()
+		client.statusByJob["job-1"] = "completed"
+		client.mu.Unlock()
+	}()
+
+	tail := int64(2)
+	logs, err := provider.GetPodLogs(context.Background(), pod.Namespace, pod.Name, "main", &corev1.PodLogOptions{
+		Follow:    true,
+		TailLines: &tail,
+	})
+	if err != nil {
+		t.Fatalf("GetPodLogs(Follow=true) returned error: %v", err)
+	}
+	defer logs.Close()
+
+	data, err := io.ReadAll(logs)
+	if err != nil {
+		t.Fatalf("read followed logs: %v", err)
+	}
+	if string(data) != "line2\nline3\n" {
+		t.Fatalf("followed fallback logs = %q, want %q", string(data), "line2\nline3\n")
+	}
+
+	client.mu.Lock()
+	gotDownloads := slices.Clone(client.downloadReqs)
+	client.mu.Unlock()
+	if !slices.Contains(gotDownloads, "dtns:"+outputPath) {
+		t.Fatalf("downloadReqs = %+v, want %q", gotDownloads, "dtns:"+outputPath)
 	}
 }
 

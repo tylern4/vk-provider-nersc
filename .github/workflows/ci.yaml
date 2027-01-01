@@ -2,10 +2,14 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ "main" ]
+    branches:
+      - "main"
   pull_request:
-    branches: [ "main" ]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -17,13 +21,16 @@ env:
 
 jobs:
   build:
+    name: Test & Build Go Binary
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
         go-version: '1.21'
         cache: true
@@ -31,64 +38,111 @@ jobs:
     - name: Install dependencies
       run: go mod download
 
-    - name: Run tests
-      run: go test ./...
+    - name: Check formatting and vet
+      run: |
+        unformatted="$(gofmt -l .)"
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files:"
+          echo "$unformatted"
+          exit 1
+        fi
+        go vet ./...
+
+    - name: Run unit and race tests
+      run: go test -race ./...
 
     - name: Build binary
       run: make build
 
+    - name: Validate scripts
+      run: |
+        bash -n examples/run-local-globus-workflow.sh
+        python3 -m py_compile scripts/check_iri.py examples/airflow_perlmutter_validation_dag.py
+
     - name: Upload binary artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: vk-provider-nersc-binary
         path: bin/vk-nersc
 
   docker:
+    name: Build Container Image
     runs-on: ubuntu-latest
     needs: build
     permissions:
       contents: read
-      packages: write
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: Log in to GitHub Container Registry
-      if: github.event_name != 'pull_request'
-      uses: docker/login-action@v3
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Build Docker image
-      run: docker build -t $REGISTRY/$IMAGE_NAME:latest .
-
-    - name: Push Docker image
-      if: github.event_name != 'pull_request'
-      run: docker push $REGISTRY/$IMAGE_NAME:latest
+    - name: Build Docker image (no push)
+      run: |
+        IMAGE_REPO="$(printf '%s' "$REGISTRY/$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+        docker build -t "$IMAGE_REPO:ci" .
 
   helm:
+    name: Lint & Package Helm Chart
     runs-on: ubuntu-latest
-    needs: docker
+    needs: build
     permissions:
-      contents: write
+      contents: read
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
+
+    - name: Lint and render Helm chart
+      run: |
+        helm lint $HELM_CHART_PATH
+        helm template vk-nersc $HELM_CHART_PATH >/dev/null
+        helm template vk-nersc $HELM_CHART_PATH -f $HELM_CHART_PATH/values-dev.yaml >/dev/null
+        helm template vk-nersc $HELM_CHART_PATH -f $HELM_CHART_PATH/values-production.yaml >/dev/null
 
     - name: Package Helm chart
       run: helm package $HELM_CHART_PATH --destination ./helm-packages
 
     - name: Upload Helm chart artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: vk-nersc-helm-chart
         path: helm-packages/*.tgz
 
-    # Optional: publish to Helm repo (e.g., GitHub Pages)
+  publish:
+    name: Publish Image & Helm Chart (main + approval)
+    runs-on: ubuntu-latest
+    needs:
+    - build
+    - docker
+    - helm
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v7
+
+    - name: Log in to GitHub Container Registry
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Build and push Docker image
+      run: |
+        IMAGE_REPO="$(printf '%s' "$REGISTRY/$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+        docker build -t "$IMAGE_REPO:latest" -t "$IMAGE_REPO:${GITHUB_SHA}" .
+        docker push "$IMAGE_REPO:latest"
+        docker push "$IMAGE_REPO:${GITHUB_SHA}"
+
+    - name: Download packaged Helm chart
+      uses: actions/download-artifact@v8
+      with:
+        name: vk-nersc-helm-chart
+        path: helm-packages
+
     - name: Deploy Helm chart to GitHub Pages
-      if: github.ref == 'refs/heads/main'
       uses: peaceiris/actions-gh-pages@v4
       with:
         github_token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,8 +1,8 @@
 # Using PVCs with VK Provider
 
 ## Overview
-PVCs allow Kubernetes workloads to request persistent storage.  
-VK maps PVC-backed volumes to Perlmutter scratch space. Globus stage-in/out is optional and is configured on the pod annotations.
+PersistentVolumeClaims (PVCs) allow Kubernetes workloads to request persistent volume mounts.
+Virtual Kubelet maps PVC-backed volumes to Perlmutter scratch space. Optional data stage-in and stage-out (via direct Globus Transfer API or single-file `<= 5 MiB` IRI v2 filesystem transfers) is configured through Pod annotations.
 
 ## Example
 ```yaml
@@ -11,10 +11,11 @@ kind: Pod
 metadata:
   name: pvc-test-pod
   annotations:
-    nersc.sf/credentialSecretName: "sfapi-client"
-    nersc.sf/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
+    nersc.slurm/account: "m1234"
+    nersc.iri/credentialSecretName: "iri-bearer"
+    nersc.iri/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
     globus.api/inputSource: "globus://source-collection-id/path/to/input"
-    nersc.sf/inputVolume: "data"
+    nersc.iri/inputVolume: "data"
     globus.api/credentialSecretName: "globus-client"
     globus.api/stagingCollectionID: "nersc-collection-id"
 spec:
@@ -33,7 +34,8 @@ spec:
 ```
 
 ## Behavior
-- Without staging annotations, VK mounts scratch-backed volumes and performs no Globus transfers.
-- With `globus.api/inputSource`, VK stages data to the concrete `nersc.sf/scratchBase` workload path before job submission.
-- With `nersc.sf/stageOut: "true"` and `globus.api/outputDest`, VK stages output after successful job completion.
-- PVC annotations are not read directly by the provider; copy staging annotations to the pod template.
+- Without staging annotations, Virtual Kubelet mounts scratch-backed volumes (discovering the user's Perlmutter scratch directory automatically on the `iri` backend when `nersc.iri/scratchBase` is unset) and performs no external transfers.
+- With `globus.api/inputSource`, Virtual Kubelet stages data to the concrete `nersc.iri/scratchBase` workload volume path via Globus before job submission.
+- With `nersc.iri/stageOut: "true"` and `globus.api/outputDest`, Virtual Kubelet stages output via Globus after successful job completion.
+- Legacy `nersc.sf/*` staging annotations remain accepted as aliases on both `iri` and `sfapi` backends.
+- Annotations placed on PVC objects themselves are not read directly by the provider; set staging annotations on the Pod template.

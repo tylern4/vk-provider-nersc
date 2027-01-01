@@ -1,6 +1,6 @@
 apiVersion: v2
 name: vk-nersc
-description: Virtual Kubelet provider for NERSC Perlmutter via Superfacility API
+description: Virtual Kubelet provider for NERSC Perlmutter via IRI API (with Superfacility API compatibility)
 type: application
 version: 0.1.0
 appVersion: "1.0.0"

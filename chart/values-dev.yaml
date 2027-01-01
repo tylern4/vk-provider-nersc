@@ -7,9 +7,17 @@ image:
   tag: latest
   pullPolicy: Always  # Always pull latest image
 
+apiBackend: "iri"
+
+iriApiEndpoint: "https://api.iri.nersc.gov/api/v2"
+
 sfApiEndpoint: "https://api.nersc.gov/api/v1.2"
 
 vkNodeName: "perlmutter-vk-dev"
+
+iriScratchBase: ""
+iriTransferLocalRoot: ""
+sfapiTransferLocalRoot: ""
 
 serviceAccount:
   name: vk-nersc-dev
@@ -41,8 +49,9 @@ statefulset:
   name: hpc-stateful-dev
   replicas: 1
   account: m9999
-  credentialSecretName: sfapi-client
-  credentialSecretKey: sf_api.json
+  backend: ""
+  credentialSecretName: iri-bearer
+  credentialSecretKey: bearer_token
   transferMode: globus
   scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
   globusCredentialSecretName: globus-client

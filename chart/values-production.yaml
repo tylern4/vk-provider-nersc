@@ -7,9 +7,17 @@ image:
   tag: latest
   pullPolicy: IfNotPresent
 
+apiBackend: "iri"
+
+iriApiEndpoint: "https://api.iri.nersc.gov/api/v2"
+
 sfApiEndpoint: "https://api.nersc.gov/api/v1.2"
 
 vkNodeName: "perlmutter-vk"
+
+iriScratchBase: ""
+iriTransferLocalRoot: ""
+sfapiTransferLocalRoot: ""
 
 serviceAccount:
   name: vk-nersc

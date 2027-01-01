@@ -20,19 +20,31 @@ spec:
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         env:
+        - name: NERSC_API_BACKEND
+          value: {{ .Values.apiBackend | quote }}
+        - name: IRI_API_ENDPOINT
+          value: {{ .Values.iriApiEndpoint | quote }}
         - name: SF_API_ENDPOINT
-          value: "{{ .Values.sfApiEndpoint }}"
+          value: {{ .Values.sfApiEndpoint | quote }}
         - name: VK_NODE_NAME
-          value: "{{ .Values.vkNodeName }}"
+          value: {{ .Values.vkNodeName | quote }}
         - name: POD_IP
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
         - name: VK_KUBELET_LISTEN_ADDR
           value: ":{{ .Values.kubeletPort }}"
+{{- with .Values.iriTransferLocalRoot }}
+        - name: IRI_TRANSFER_LOCAL_ROOT
+          value: {{ . | quote }}
+{{- end }}
 {{- with .Values.sfapiTransferLocalRoot }}
         - name: SFAPI_TRANSFER_LOCAL_ROOT
-          value: "{{ . }}"
+          value: {{ . | quote }}
+{{- end }}
+{{- with .Values.iriScratchBase }}
+        - name: IRI_SCRATCH_BASE
+          value: {{ . | quote }}
 {{- end }}
 {{- with .Values.extraEnv }}
 {{- range . }}

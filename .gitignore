@@ -1,4 +1,6 @@
 bin/
 sf_api.json
+.iri_token*
+iri_token*
 __pycache__/
 *.pyc

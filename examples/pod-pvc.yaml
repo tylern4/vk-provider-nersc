@@ -26,13 +26,13 @@ metadata:
   name: pvc-test-pod
   annotations:
     nersc.slurm/account: "m1234"
-    nersc.sf/credentialSecretName: "sfapi-client"
-    nersc.sf/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
+    nersc.iri/credentialSecretName: "iri-bearer"
+    nersc.iri/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
     globus.api/inputSource: "globus://source-collection-id/path/to/input"
-    nersc.sf/inputVolume: "input"
+    nersc.iri/inputVolume: "input"
     globus.api/outputDest: "globus://destination-collection-id/path/to/output"
-    nersc.sf/outputVolume: "output"
-    nersc.sf/stageOut: "true"
+    nersc.iri/outputVolume: "output"
+    nersc.iri/stageOut: "true"
     globus.api/credentialSecretName: "globus-client"
     globus.api/stagingCollectionID: "nersc-collection-id"
 spec:
