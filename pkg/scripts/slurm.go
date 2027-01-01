@@ -127,6 +127,15 @@ func validatePodForSlurmScript(pod *corev1.Pod) error {
 	if len(pod.Spec.Containers) == 0 {
 		return fmt.Errorf("pod %s has no containers", pod.Name)
 	}
+	for _, c := range pod.Spec.Containers {
+		image := strings.TrimSpace(c.Image)
+		if image == "" {
+			return fmt.Errorf("container %q image is required", c.Name)
+		}
+		if strings.HasPrefix(image, "-") {
+			return fmt.Errorf("container %q image %q must not start with '-'", c.Name, c.Image)
+		}
+	}
 	return nil
 }
 
@@ -359,7 +368,7 @@ func containerRunCommand(c corev1.Container, volPaths map[string]string, inPod b
 		args = append(args, "--pod", `"$POD_ID"`)
 	}
 	args = append(args, buildVolumeArgs(c.VolumeMounts, volPaths)...)
-	args = append(args, shellQuote(c.Image))
+	args = append(args, shellQuote(strings.TrimSpace(c.Image)))
 	args = append(args, shellQuoteAll(c.Command)...)
 	args = append(args, shellQuoteAll(c.Args)...)
 	return strings.Join(args, " ")
