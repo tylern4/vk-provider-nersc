@@ -2,10 +2,14 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches-ignore:
-      - "gh-pages"
+    branches:
+      - "main"
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -23,10 +27,10 @@ jobs:
       contents: read
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
         go-version: '1.21'
         cache: true
@@ -56,7 +60,7 @@ jobs:
         python3 -m py_compile scripts/check_iri.py examples/airflow_perlmutter_validation_dag.py
 
     - name: Upload binary artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: vk-provider-nersc-binary
         path: bin/vk-nersc
@@ -69,7 +73,7 @@ jobs:
       contents: read
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Build Docker image (no push)
       run: |
@@ -84,7 +88,7 @@ jobs:
       contents: read
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Lint and render Helm chart
       run: |
@@ -97,7 +101,7 @@ jobs:
       run: helm package $HELM_CHART_PATH --destination ./helm-packages
 
     - name: Upload Helm chart artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: vk-nersc-helm-chart
         path: helm-packages/*.tgz
@@ -116,10 +120,10 @@ jobs:
       packages: write
     steps:
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Log in to GitHub Container Registry
-      uses: docker/login-action@v3
+      uses: docker/login-action@v4
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
@@ -133,7 +137,7 @@ jobs:
         docker push "$IMAGE_REPO:${GITHUB_SHA}"
 
     - name: Download packaged Helm chart
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: vk-nersc-helm-chart
         path: helm-packages
