@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,11 @@ import (
 )
 
 const (
+	annotationIRICredentialSecretName = "nersc.iri/credentialSecretName"
+	annotationIRICredentialSecretKey  = "nersc.iri/credentialSecretKey"
+	annotationIRITokenSecretName      = "nersc.iri/tokenSecretName"
+	annotationIRITokenSecretKey       = "nersc.iri/tokenSecretKey"
+
 	annotationCredentialSecretName = "nersc.sf/credentialSecretName"
 	annotationCredentialSecretKey  = "nersc.sf/credentialSecretKey"
 
@@ -23,12 +29,20 @@ const (
 	defaultJWKSecretKey         = "jwk"
 	defaultSecretJWKKey         = "secret"
 	defaultBearerTokenSecretKey = "bearer_token"
+	defaultIRITokenSecretKey    = "iri_token"
 
-	// removedTokenSecretKey held raw bearer tokens before the key was renamed.
-	// It is not read, only named in the error below so old Secrets fail with a
-	// migration hint instead of a missing-client-credential error.
+	// removedTokenSecretKey held raw bearer tokens on SFAPI before the key was renamed.
+	// On SFAPI it is rejected with a migration hint; on IRI it is accepted as a fallback
+	// after "bearer_token" and "iri_token".
 	removedTokenSecretKey = "token"
 )
+
+// BackendTokenResolver is an optional extension of TokenResolver that resolves
+// credentials tailored to a Pod's target facility API backend ("iri" vs "sfapi").
+type BackendTokenResolver interface {
+	TokenResolver
+	TokenForPodBackend(ctx context.Context, pod *corev1.Pod, backend BackendType) (string, error)
+}
 
 type bearerTokenSource interface {
 	Token(context.Context) (string, error)
@@ -71,6 +85,16 @@ func NewSecretTokenResolver(secrets coreclientv1.SecretsGetter) *SecretTokenReso
 	}
 }
 
+// HasIRICredentials reports whether pod carries IRI credential/token Secret annotations.
+func HasIRICredentials(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	return getAnnotation(pod, annotationIRICredentialSecretName) != "" ||
+		getAnnotation(pod, annotationIRITokenSecretName) != ""
+}
+
+// HasSuperfacilityCredentials reports whether pod carries Superfacility credential/token Secret annotations.
 func HasSuperfacilityCredentials(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
@@ -79,7 +103,29 @@ func HasSuperfacilityCredentials(pod *corev1.Pod) bool {
 		getAnnotation(pod, annotationTokenSecretName) != ""
 }
 
+// HasBackendCredentials reports whether pod carries either IRI (nersc.iri/*) or
+// Superfacility (nersc.sf/*) credential/token Secret annotations.
+func HasBackendCredentials(pod *corev1.Pod) bool {
+	return HasIRICredentials(pod) || HasSuperfacilityCredentials(pod)
+}
+
 func (r *SecretTokenResolver) TokenForPod(ctx context.Context, pod *corev1.Pod) (string, error) {
+	if pod != nil {
+		switch BackendType(strings.ToLower(getAnnotation(pod, AnnotationBackend))) {
+		case BackendIRI:
+			return r.TokenForPodBackend(ctx, pod, BackendIRI)
+		case BackendSFAPI:
+			return r.TokenForPodBackend(ctx, pod, BackendSFAPI)
+		case "":
+			if HasIRICredentials(pod) && !HasSuperfacilityCredentials(pod) {
+				return r.TokenForPodBackend(ctx, pod, BackendIRI)
+			}
+		}
+	}
+	return r.TokenForPodBackend(ctx, pod, BackendSFAPI)
+}
+
+func (r *SecretTokenResolver) TokenForPodBackend(ctx context.Context, pod *corev1.Pod, backend BackendType) (string, error) {
 	if r == nil || r.secrets == nil {
 		return "", fmt.Errorf("Kubernetes secret client is not configured")
 	}
@@ -87,17 +133,159 @@ func (r *SecretTokenResolver) TokenForPod(ctx context.Context, pod *corev1.Pod) 
 		return "", fmt.Errorf("pod is required")
 	}
 
-	secretName := firstNonEmpty(
-		getAnnotation(pod, annotationCredentialSecretName),
-		getAnnotation(pod, annotationTokenSecretName),
+	if BackendType(strings.ToLower(strings.TrimSpace(string(backend)))) == BackendIRI {
+		return r.iriTokenForPod(ctx, pod)
+	}
+	return r.sfapiTokenForPod(ctx, pod)
+}
+
+type secretAnnotationPair struct {
+	nameAnnotation string
+	keyAnnotation  string
+}
+
+func resolvePairedSecretRef(pod *corev1.Pod, pairs ...secretAnnotationPair) (string, string) {
+	for _, pair := range pairs {
+		if name := getAnnotation(pod, pair.nameAnnotation); name != "" {
+			return name, getAnnotation(pod, pair.keyAnnotation)
+		}
+	}
+	return "", ""
+}
+
+func (r *SecretTokenResolver) iriTokenForPod(ctx context.Context, pod *corev1.Pod) (string, error) {
+	secretName, secretKey := resolvePairedSecretRef(pod,
+		secretAnnotationPair{annotationIRICredentialSecretName, annotationIRICredentialSecretKey},
+		secretAnnotationPair{annotationIRITokenSecretName, annotationIRITokenSecretKey},
+		secretAnnotationPair{annotationCredentialSecretName, annotationCredentialSecretKey},
+		secretAnnotationPair{annotationTokenSecretName, annotationTokenSecretKey},
+	)
+	if secretName == "" {
+		return "", fmt.Errorf("%s is required", annotationIRICredentialSecretName)
+	}
+	namespace := pod.Namespace
+	if namespace == "" {
+		namespace = "default"
+	}
+
+	secret, err := r.secrets.Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("read IRI credential secret %s/%s: %w", namespace, secretName, err)
+	}
+
+	return iriBearerTokenFromSecret(secret, namespace, secretKey)
+}
+
+func iriBearerTokenFromSecret(secret *corev1.Secret, fallbackNamespace, requestedKey string) (string, error) {
+	if secret == nil {
+		return "", fmt.Errorf("IRI credential secret is required")
+	}
+	ns := firstNonEmpty(secret.Namespace, fallbackNamespace)
+
+	if requestedKey != "" {
+		data, ok := secret.Data[requestedKey]
+		if !ok {
+			return "", fmt.Errorf("IRI credential secret %s/%s missing key %q", ns, secret.Name, requestedKey)
+		}
+		return parseIRIBearerTokenData(ns, secret.Name, requestedKey, data)
+	}
+
+	for _, key := range []string{defaultBearerTokenSecretKey, defaultIRITokenSecretKey, removedTokenSecretKey} {
+		if data, ok := secret.Data[key]; ok {
+			return parseIRIBearerTokenData(ns, secret.Name, key, data)
+		}
+	}
+
+	if hasSFAPICredentialKeys(secret) {
+		return "", fmt.Errorf(
+			"IRI credential secret %s/%s contains SFAPI JWK client credentials; the IRI backend requires a static bearer token under key %q, %q, or %q",
+			ns, secret.Name, defaultBearerTokenSecretKey, defaultIRITokenSecretKey, removedTokenSecretKey,
+		)
+	}
+
+	return "", fmt.Errorf(
+		"IRI credential secret %s/%s missing bearer token key (%q, %q, or %q)",
+		ns, secret.Name, defaultBearerTokenSecretKey, defaultIRITokenSecretKey, removedTokenSecretKey,
+	)
+}
+
+func parseIRIBearerTokenData(namespace, secretName, key string, data []byte) (string, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return "", fmt.Errorf("IRI bearer token secret %s/%s key %q is empty", namespace, secretName, key)
+	}
+
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if looksLikeSFAPICredentialJSON(trimmed) {
+			return "", fmt.Errorf(
+				"IRI credential secret %s/%s key %q contains SFAPI JWK client credentials; the IRI backend requires a static bearer token, not SFAPI JWK client credentials",
+				namespace, secretName, key,
+			)
+		}
+		return "", fmt.Errorf(
+			"IRI credential secret %s/%s key %q contains a JSON structure; the IRI backend requires a raw static bearer token string",
+			namespace, secretName, key,
+		)
+	}
+
+	if trimmed[0] == '"' && json.Valid(trimmed) {
+		var unquoted string
+		if err := json.Unmarshal(trimmed, &unquoted); err == nil {
+			token := strings.TrimSpace(unquoted)
+			if token == "" {
+				return "", fmt.Errorf("IRI bearer token secret %s/%s key %q is empty", namespace, secretName, key)
+			}
+			return token, nil
+		}
+	}
+
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("IRI bearer token secret %s/%s key %q is empty", namespace, secretName, key)
+	}
+	return token, nil
+}
+
+func looksLikeSFAPICredentialJSON(data []byte) bool {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return false
+	}
+	for _, k := range []string{"client_id", "jwk", "secret", "kty"} {
+		if _, exists := obj[k]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSFAPICredentialKeys(secret *corev1.Secret) bool {
+	if secret == nil || len(secret.Data) == 0 {
+		return false
+	}
+	if data, ok := secret.Data[defaultCredentialSecretKey]; ok {
+		if len(bytes.TrimSpace(data)) > 0 {
+			return true
+		}
+	}
+	for _, k := range []string{defaultClientIDSecretKey, defaultJWKSecretKey} {
+		if data, ok := secret.Data[k]; ok && len(bytes.TrimSpace(data)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *SecretTokenResolver) sfapiTokenForPod(ctx context.Context, pod *corev1.Pod) (string, error) {
+	secretName, secretKey := resolvePairedSecretRef(pod,
+		secretAnnotationPair{annotationCredentialSecretName, annotationCredentialSecretKey},
+		secretAnnotationPair{annotationTokenSecretName, annotationTokenSecretKey},
+		secretAnnotationPair{annotationIRICredentialSecretName, annotationIRICredentialSecretKey},
+		secretAnnotationPair{annotationIRITokenSecretName, annotationIRITokenSecretKey},
 	)
 	if secretName == "" {
 		return "", fmt.Errorf("%s is required", annotationCredentialSecretName)
 	}
-	secretKey := firstNonEmpty(
-		getAnnotation(pod, annotationCredentialSecretKey),
-		getAnnotation(pod, annotationTokenSecretKey),
-	)
 	namespace := pod.Namespace
 	if namespace == "" {
 		namespace = "default"

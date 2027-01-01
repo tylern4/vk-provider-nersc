@@ -36,14 +36,9 @@ import (
 )
 
 func main() {
-	endpoint := os.Getenv("SF_API_ENDPOINT")
-	nodeName := os.Getenv("VK_NODE_NAME")
-	if nodeName == "" {
-		nodeName = "perlmutter-vk"
-	}
+	nodeName := firstNonEmpty(os.Getenv("VK_NODE_NAME"), "perlmutter-vk")
 	nodeAddress := firstNonEmpty(os.Getenv("VK_NODE_IP"), os.Getenv("POD_IP"), "127.0.0.1")
 	kubeletListenAddr := firstNonEmpty(os.Getenv("VK_KUBELET_LISTEN_ADDR"), ":10250")
-	localTransferRoot := os.Getenv("SFAPI_TRANSFER_LOCAL_ROOT")
 
 	// Create Kubernetes client
 	config, err := rest.InClusterConfig()
@@ -64,13 +59,19 @@ func main() {
 		log.Fatalf("Failed to create Kubernetes client: %v", err)
 	}
 
-	prov, err := provider.NewNerscProvider(endpoint, nodeName, provider.NewSecretTokenResolver(clientset.CoreV1()))
+	providerCfg, err := buildProviderConfigFromEnv(
+		os.Getenv,
+		provider.NewSecretTokenResolver(clientset.CoreV1()),
+		provider.NewSecretGlobusClientResolver(clientset.CoreV1()),
+	)
+	if err != nil {
+		log.Fatalf("Invalid provider configuration: %v", err)
+	}
+
+	prov, err := provider.NewNerscProviderWithConfig(providerCfg)
 	if err != nil {
 		log.Fatalf("Failed to create provider: %v", err)
 	}
-	prov.SetNodeAddress(nodeAddress)
-	prov.SetLocalTransferRoot(localTransferRoot)
-	prov.SetGlobusClientResolver(provider.NewSecretGlobusClientResolver(clientset.CoreV1()))
 
 	// Create the virtual node
 	virtualNode := &corev1.Node{
@@ -101,7 +102,8 @@ func main() {
 		log.Fatalf("Failed to start kubelet API: %v", err)
 	}
 	defer kubeletServer.Close()
-	log.Printf("Started kubelet-compatible API on %s, advertising node address %s", kubeletListenAddr, nodeAddress)
+	log.Printf("Started kubelet-compatible API on %s, advertising node address %s (default backend: %s)",
+		kubeletListenAddr, nodeAddress, prov.DefaultBackend())
 
 	podInformerFactory := informers.NewSharedInformerFactoryWithOptions(
 		clientset,
@@ -136,7 +138,7 @@ func main() {
 		ConfigMapInformer: configMapInformer,
 		ServiceInformer:   serviceInformer,
 		PodEventFilterFunc: func(ctx context.Context, pod *corev1.Pod) bool {
-			return pod != nil && pod.Spec.NodeName == nodeName && provider.HasSuperfacilityCredentials(pod)
+			return shouldHandlePod(nodeName, pod)
 		},
 	})
 	if err != nil {
@@ -201,6 +203,19 @@ func startKubeletAPI(ctx context.Context, listenAddr, nodeName, nodeAddress stri
 	return server, nil
 }
 
+type flushWriter struct {
+	w       io.Writer
+	flusher http.Flusher
+}
+
+func (fw flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if n > 0 && fw.flusher != nil {
+		fw.flusher.Flush()
+	}
+	return n, err
+}
+
 func handleContainerLogs(prov *provider.NerscProvider) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -228,7 +243,13 @@ func handleContainerLogs(prov *provider.NerscProvider) http.HandlerFunc {
 		defer logs.Close()
 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if _, err := io.Copy(w, logs); err != nil {
+		var dst io.Writer = w
+		if opts != nil && opts.Follow {
+			if flusher, ok := w.(http.Flusher); ok {
+				dst = flushWriter{w: w, flusher: flusher}
+			}
+		}
+		if _, err := io.Copy(dst, logs); err != nil {
 			log.Printf("Failed to write container logs for %s/%s/%s: %v", parts[0], parts[1], parts[2], err)
 		}
 	}
@@ -349,6 +370,39 @@ func selfSignedServingCert(nodeName, nodeAddress string) (tls.Certificate, error
 		return tls.Certificate{}, fmt.Errorf("load kubelet serving key pair: %w", err)
 	}
 	return cert, nil
+}
+
+func buildProviderConfigFromEnv(
+	getenv func(string) string,
+	tokenResolver provider.TokenResolver,
+	globusResolver provider.GlobusClientResolver,
+) (provider.ProviderConfig, error) {
+	iriEndpoint := getenv("IRI_API_ENDPOINT")
+	sfEndpoint := getenv("SF_API_ENDPOINT")
+	defaultBackend, err := provider.ResolveDefaultBackend(getenv("NERSC_API_BACKEND"), iriEndpoint, sfEndpoint)
+	if err != nil {
+		return provider.ProviderConfig{}, err
+	}
+
+	nodeName := firstNonEmpty(getenv("VK_NODE_NAME"), "perlmutter-vk")
+	nodeAddress := firstNonEmpty(getenv("VK_NODE_IP"), getenv("POD_IP"), "127.0.0.1")
+
+	return provider.ProviderConfig{
+		DefaultBackend:         defaultBackend,
+		IRIEndpoint:            iriEndpoint,
+		SFEndpoint:             sfEndpoint,
+		NodeName:               nodeName,
+		NodeAddress:            nodeAddress,
+		IRITransferLocalRoot:   getenv("IRI_TRANSFER_LOCAL_ROOT"),
+		SFAPITransferLocalRoot: getenv("SFAPI_TRANSFER_LOCAL_ROOT"),
+		IRIScratchBase:         getenv("IRI_SCRATCH_BASE"),
+		TokenResolver:          tokenResolver,
+		GlobusClientResolver:   globusResolver,
+	}, nil
+}
+
+func shouldHandlePod(nodeName string, pod *corev1.Pod) bool {
+	return pod != nil && pod.Spec.NodeName == nodeName && provider.HasBackendCredentials(pod)
 }
 
 func firstNonEmpty(values ...string) string {
