@@ -1,4 +1,11 @@
-{{- if .Values.statefulset.enabled }}
+{{- if and .Values.statefulset .Values.statefulset.enabled }}
+{{- $effectiveBackend := lower (default (default "iri" .Values.apiBackend) .Values.statefulset.backend) }}
+{{- $transferMode := lower (default "" .Values.statefulset.transferMode) }}
+{{- $isGlobusTransfer := or (eq $transferMode "") (eq $transferMode "globus") }}
+{{- $prefix := "nersc.iri" }}
+{{- if eq $effectiveBackend "sfapi" }}
+{{- $prefix = "nersc.sf" }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -16,46 +23,55 @@ spec:
       labels:
         app: {{ .Values.statefulset.name }}
       annotations:
-        nersc.slurm/account: "{{ .Values.statefulset.account }}"
-        nersc.sf/credentialSecretName: "{{ .Values.statefulset.credentialSecretName }}"
+        nersc.slurm/account: {{ .Values.statefulset.account | quote }}
+{{- with .Values.statefulset.backend }}
+        nersc.vk/backend: {{ lower . | quote }}
+{{- end }}
+        {{ $prefix }}/credentialSecretName: {{ .Values.statefulset.credentialSecretName | quote }}
 {{- with .Values.statefulset.credentialSecretKey }}
-        nersc.sf/credentialSecretKey: "{{ . }}"
+        {{ $prefix }}/credentialSecretKey: {{ . | quote }}
 {{- end }}
 {{- with .Values.statefulset.transferMode }}
-        nersc.sf/transferMode: "{{ . }}"
+        {{ $prefix }}/transferMode: {{ lower . | quote }}
 {{- end }}
 {{- with .Values.statefulset.scratchBase }}
-        nersc.sf/scratchBase: "{{ . }}"
+        {{ $prefix }}/scratchBase: {{ . | quote }}
 {{- end }}
+{{- if $isGlobusTransfer }}
 {{- with .Values.statefulset.globusCredentialSecretName }}
-        globus.api/credentialSecretName: "{{ . }}"
+        globus.api/credentialSecretName: {{ . | quote }}
 {{- end }}
 {{- with .Values.statefulset.globusCredentialSecretKey }}
-        globus.api/credentialSecretKey: "{{ . }}"
+        globus.api/credentialSecretKey: {{ . | quote }}
 {{- end }}
 {{- with .Values.statefulset.globusStagingCollectionID }}
-        globus.api/stagingCollectionID: "{{ . }}"
+        globus.api/stagingCollectionID: {{ . | quote }}
 {{- end }}
 {{- with .Values.statefulset.globusScope }}
-        globus.api/scope: "{{ . }}"
+        globus.api/scope: {{ . | quote }}
 {{- end }}
-{{- if eq (default "globus" .Values.statefulset.transferMode) "globus" }}
-        globus.api/inputSource: "{{ .Values.statefulset.inputSource }}"
+{{- end }}
+{{- with .Values.statefulset.inputSource }}
+{{- if $isGlobusTransfer }}
+        globus.api/inputSource: {{ . | quote }}
 {{- else }}
-        nersc.sf/inputSource: "{{ .Values.statefulset.inputSource }}"
+        {{ $prefix }}/inputSource: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- with .Values.statefulset.inputVolume }}
-        nersc.sf/inputVolume: "{{ . }}"
+        {{ $prefix }}/inputVolume: {{ . | quote }}
 {{- end }}
-{{- if eq (default "globus" .Values.statefulset.transferMode) "globus" }}
-        globus.api/outputDest: "{{ .Values.statefulset.outputDest }}"
+{{- with .Values.statefulset.outputDest }}
+{{- if $isGlobusTransfer }}
+        globus.api/outputDest: {{ . | quote }}
 {{- else }}
-        nersc.sf/outputDest: "{{ .Values.statefulset.outputDest }}"
+        {{ $prefix }}/outputDest: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- with .Values.statefulset.outputVolume }}
-        nersc.sf/outputVolume: "{{ . }}"
+        {{ $prefix }}/outputVolume: {{ . | quote }}
 {{- end }}
-        nersc.sf/stageOut: "{{ .Values.statefulset.stageOut }}"
+        {{ $prefix }}/stageOut: {{ .Values.statefulset.stageOut | quote }}
     spec:
       nodeSelector:
         kubernetes.io/hostname: {{ .Values.statefulset.nodeSelector | quote }}

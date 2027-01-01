@@ -1,11 +1,11 @@
-# Using Local Globus CLI and SFAPI Tokens
+# Using Local Globus CLI and NERSC Tokens
 
 This provider can use credentials already created by the Globus CLI and NERSC tooling:
 
 - Globus CLI tokens in `~/.globus/cli/storage.db`
-- An SFAPI bearer token in `~/.ssh/nersc-token`
+- A NERSC IRI API v2 (or legacy SFAPI) bearer token in `~/.ssh/nersc-token`
 
-The files contain credentials with the authority of your Globus and NERSC accounts. Keep them readable only by your user, never commit them, and create the Kubernetes Secrets in the same namespace as the workload.
+The files contain credentials with the authority of your Globus and NERSC accounts. Keep them readable only by your user (`chmod 600`), never commit them, and create the Kubernetes Secrets in the same namespace as the workload.
 
 ## Prerequisites
 
@@ -17,18 +17,24 @@ The files contain credentials with the authority of your Globus and NERSC accoun
    ```
 
 2. Ensure the CLI session has consent for both collections. Accessing each collection with `globus ls <collection-id>:<path>` will prompt with the appropriate `globus session consent` command if more consent is needed.
-3. Generate or copy a current SFAPI access token to `~/.ssh/nersc-token` and restrict it:
+3. Generate or copy a current NERSC IRI bearer token (or SFAPI access token when using `NERSC_API_BACKEND=sfapi`) to `~/.ssh/nersc-token` and restrict its permissions:
 
    ```bash
    chmod 600 ~/.ssh/nersc-token
    ```
 
-4. Confirm `kubectl` targets the Kubernetes cluster and namespace where the virtual kubelet is running. A kubeconfig connects to Kubernetes, not directly to SFAPI. The provider watches Pods in that cluster and makes the outbound SFAPI requests.
+   Verify NERSC IRI API v2 connectivity and account readiness with the standard-library diagnostic script:
+
+   ```bash
+   python3 scripts/check_iri.py --token-file ~/.ssh/nersc-token
+   ```
+
+4. Confirm `kubectl` targets the Kubernetes cluster and namespace where the Virtual Kubelet provider is running. A kubeconfig connects to Kubernetes, not directly to NERSC APIs. The provider watches Pods in that cluster and makes the outbound IRI API v2 (or SFAPI) requests.
 
    For local development, start the provider and run the workflow with the same local-cluster kubeconfig:
 
    ```bash
-   KUBECONFIG=/path/to/local-kubeconfig ./bin/vk-nersc
+   KUBECONFIG=/path/to/local-kubeconfig NERSC_API_BACKEND=iri ./bin/vk-nersc
    KUBECONFIG=/path/to/local-kubeconfig ./examples/run-local-globus-workflow.sh
    ```
 
@@ -41,12 +47,12 @@ The files contain credentials with the authority of your Globus and NERSC accoun
    kubectl get namespace <workflow-namespace>
    ```
 
-## Import the SFAPI token
+## Import the NERSC bearer token
 
-Create or update a Secret without putting the token itself on the command line:
+Create or update a workload Secret without putting the token itself on the command line:
 
 ```bash
-kubectl create secret generic sfapi-local-token \
+kubectl create secret generic iri-local-token \
   --from-file=bearer_token="$HOME/.ssh/nersc-token" \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
@@ -56,10 +62,12 @@ Reference it from the Pod:
 ```yaml
 metadata:
   annotations:
-    nersc.sf/credentialSecretName: sfapi-local-token
+    nersc.iri/credentialSecretName: iri-local-token
 ```
 
-The provider trims a trailing newline from the file. It does not refresh supplied SFAPI bearer tokens, so recreate the Secret when `~/.ssh/nersc-token` changes or expires.
+(If running against the legacy Superfacility API, set `nersc.vk/backend: "sfapi"` and `nersc.sf/credentialSecretName: iri-local-token`.)
+
+The provider trims a trailing newline from the file. Static bearer tokens are not refreshed automatically, so recreate the Secret when `~/.ssh/nersc-token` changes or expires.
 
 ## Import Globus CLI credentials
 
@@ -81,7 +89,7 @@ Refresh mode avoids a workflow failing merely because the CLI access token expir
 
 ## Run the example workflow
 
-[The example script](../examples/run-local-globus-workflow.sh) creates uniquely named, temporary SFAPI and Globus Secrets, submits a Pod that stages a source directory into NERSC scratch, runs a small container on Perlmutter, prints up to 20 staged file paths, and removes the Pod and Secrets when it finishes.
+[The example script](../examples/run-local-globus-workflow.sh) creates uniquely named, temporary NERSC and Globus Secrets, submits a Pod that stages a source directory into NERSC scratch, runs a small container on Perlmutter, prints up to 20 staged file paths, retrieves the job output log via IRI v2 (`POST /filesystem/view` + `GET /task/{id}`) or SFAPI (`GET /utilities/download`), and removes the Pod before deleting the temporary Secrets.
 
 Set the required values and run:
 
@@ -98,6 +106,9 @@ NERSC_SCRATCH_BASE=/pscratch/sd/a/alice/vk-provider-nersc \
 Use `./examples/run-local-globus-workflow.sh --help` for all settings. Useful options include:
 
 ```bash
+NERSC_API_BACKEND=iri               # iri (default) or sfapi
+IRI_API_ENDPOINT=https://api.iri.nersc.gov/api/v2
+IRI_TOKEN_FILE=~/.ssh/nersc-token   # Or set IRI_API_TOKEN directly (SFAPI_TOKEN_FILE also accepted)
 GLOBUS_TOKEN_NAMESPACE=<namespace>  # Select one of multiple CLI profiles
 GLOBUS_TOKEN_MODE=bearer            # Use the current access token
 KUBE_NAMESPACE=my-workloads         # Create resources in another namespace
@@ -105,8 +116,8 @@ KEEP_RESOURCES=1                    # Retain resources for inspection
 WORKFLOW_IMAGE=<accessible-image>   # Override the Alpine smoke-test image
 ```
 
-When `KEEP_RESOURCES=1`, remove the named Pod and Secrets shown by the script after inspection. Otherwise cleanup is automatic, including on failure.
+When `KEEP_RESOURCES=1`, remove the named Pod and Secrets shown by the script after inspection. Otherwise cleanup is automatic, waiting for Pod deletion before removing the Secrets so any active Perlmutter job can be cancelled cleanly.
 
 ## Manual Globus Secret creation
 
-For manual configuration, avoid printing query results to the terminal. Redirect the selected JSON fields into mode-`600` temporary files, create the Secret with `kubectl --from-file`, and immediately remove those files. The example script is the recommended reference because it also handles multiple CLI profiles, token expiry, cleanup, and shell tracing.
+For manual configuration, avoid printing query results to the terminal. Redirect the selected JSON fields into mode-`600` temporary files, create the Secret with `kubectl --from-file`, and immediately remove those files. The example script is the recommended reference because it also handles multiple CLI profiles, token expiry, safe cleanup ordering, and shell tracing.

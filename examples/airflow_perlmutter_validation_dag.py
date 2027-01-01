@@ -31,7 +31,7 @@ with DAG(
             """,
         ],
         annotations={
-            "nersc.sf/credentialSecretName": "sfapi-client",
+            "nersc.iri/credentialSecretName": "iri-bearer",
             "nersc.slurm/account": "nstaff",
             "nersc.slurm/time": "00:05:00",
             "nersc.slurm/mem": "1GB",

@@ -7,14 +7,26 @@ image:
   tag: latest
   pullPolicy: IfNotPresent
 
+apiBackend: "iri"
+
+iriApiEndpoint: "https://api.iri.nersc.gov/api/v2"
+
 sfApiEndpoint: "https://api.nersc.gov/api/v1.2"
 
 vkNodeName: "perlmutter-vk"
 
 kubeletPort: 10250
 
-# Provider-local root for SFAPI utilities transfer mode. Mount a shared volume
-# here before using nersc.sf/transferMode=sfapi.
+# Optional concrete Perlmutter scratch base override for the IRI backend before
+# /storage/locations and /account/whoami discovery.
+iriScratchBase: ""
+
+# Provider-local root for single-file (<= 5 MiB) IRI filesystem transfer mode.
+# Mount a shared volume here before using nersc.iri/transferMode=iri.
+iriTransferLocalRoot: ""
+
+# Provider-local root for legacy SFAPI utilities transfer mode. Mount a shared
+# volume here before using nersc.sf/transferMode=sfapi.
 sfapiTransferLocalRoot: ""
 
 serviceAccount:
@@ -38,8 +50,9 @@ statefulset:
   name: hpc-stateful
   replicas: 2
   account: m1234
-  credentialSecretName: sfapi-client
-  credentialSecretKey: sf_api.json
+  backend: ""
+  credentialSecretName: iri-bearer
+  credentialSecretKey: bearer_token
   transferMode: globus
   scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
   globusCredentialSecretName: globus-client

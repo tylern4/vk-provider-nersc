@@ -3,48 +3,64 @@
 This project implements a **Virtual Kubelet provider** that connects NERSC's **Perlmutter** supercomputer to a Kubernetes cluster using:
 
 - [Virtual Kubelet](https://virtual-kubelet.io/)
-- NERSC **Superfacility API**
-- **Podman-HPC** for container execution
-- Slurm job submission
-- Optional Globus **data staging** via the Globus Auth and Transfer APIs
-- **PVC integration**
-- **StatefulSet-aware** scratch paths and per-replica staging
+- **NERSC IRI Facility API v2** (`https://api.iri.nersc.gov/api/v2`, default) with runtime-selectable **Superfacility API v1.2** (`https://api.nersc.gov/api/v1.2`) compatibility
+- **Podman-HPC** (and optional PSIJ native container specs) for container execution on Perlmutter
+- Slurm / PSIJ `JobSpec` job submission, monitoring, cancellation, and incremental log streaming
+- Optional Globus **data staging** via direct Globus Auth and Transfer APIs (`globus.api/*`), plus single-file (`<= 5 MiB`) inline staging via IRI v2 (`transferMode=iri`)
+- **Automatic Perlmutter scratch discovery** via IRI v2 `/storage/locations` and `/account/whoami`
+- **PVC integration** and **StatefulSet-aware** scratch paths and per-replica staging
 
 It allows Kubernetes workloads (Pods, Jobs, StatefulSets) to be scheduled onto Perlmutter compute nodes transparently.
 
 ---
 
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    Pod["Kubernetes Pod on Virtual Kubelet (perlmutter-vk)"] --> Filter["Pod Credential Filter (nersc.iri/* or nersc.sf/*)"]
+    Filter --> Selector["Runtime Backend Selector: nersc.vk/backend annotation -> NERSC_API_BACKEND env"]
+    Selector -->|iri - default| IRIBackend["IRI API v2 Backend (pkg/iri + pkg/scripts)"]
+    Selector -->|sfapi| SFBackend["Superfacility API v1.2 Backend (pkg/superfacility + pkg/scripts)"]
+    Pod -->|transferMode=globus| Globus["Direct Globus Auth & Transfer API (pkg/globus)"]
+    IRIBackend --> IRIEndpoints["https://api.iri.nersc.gov/api/v2\n- GET /compute/resources & POST /filesystem/resources\n- GET /storage/locations/{id} & GET /account/whoami\n- POST /compute/job/{id} (PSIJ JobSpec + Idempotency-Key)\n- GET /compute/status/{id}/{job_id} & DELETE /compute/cancel/{id}/{job_id}\n- POST /filesystem/{mkdir,upload,download,view,tail}/{id} -> GET /task/{task_id}"]
+    SFBackend --> SFEndpoints["https://api.nersc.gov/api/v1.2\n- OIDC private_key_jwt or bearer_token\n- POST/GET/DELETE /compute/jobs/perlmutter\n- PUT/GET/POST /utilities/{upload,download,command}"]
+```
+
+---
+
 ## Features
 
-- Submit K8s Pods as Slurm jobs via Superfacility API
-- Run containers with Podman-HPC on Perlmutter
-- Monitor job status and map to Pod phases
-- Retrieve logs from HPC jobs
-- Optional Globus stage-in/out via direct Globus API integration
-- Slurm resource annotations for multi-node jobs
-- PVC integration for volume mounts
-- StatefulSet-aware scratch paths and per-replica staging
-- Helm chart for easy deployment (dev & prod)
-- CI/CD pipeline via GitHub Actions
-- Helmfile for multi-env deployment
+- Submit Kubernetes Pods, Jobs, and StatefulSets to Perlmutter via **NERSC IRI Facility API v2** (PSIJ `JobSpec`) or **Superfacility API v1.2** (`sbatch`)
+- Switch backends globally (`NERSC_API_BACKEND=iri|sfapi`) or per Pod (`nersc.vk/backend: "iri"|"sfapi"`)
+- Authenticate IRI workloads with workload-namespaced static bearer token Secrets (`iri-bearer`)
+- Automatically discover concrete Perlmutter scratch paths on `iri` via `/storage/locations` and `/account/whoami`
+- Run single-node, rank-launched (`srun`), and multi-container sidecar (`podman-hpc pod`) workloads with Podman-HPC
+- Stream job logs incrementally via IRI v2 `/filesystem/view` and `/filesystem/tail` async tasks
+- Stage directory-scale datasets via direct Globus Auth & Transfer APIs (`transferMode=globus`) or small config/result files (`<= 5 MiB`) via IRI v2 filesystem endpoints (`transferMode=iri`)
+- Deploy to development and production clusters with Helm and Helmfile
 
 ---
 
 ## Project Structure
 
-```
+```text
 vk-provider-nersc/
-├── cmd/vk-nersc/               # Main VK provider entrypoint
-├── pkg/provider/               # Provider logic
-├── pkg/scripts/                 # Slurm script generation
-├── pkg/superfacility/           # Superfacility API client
-├── chart/                       # Helm chart
-├── examples/                    # Example manifests
-├── .github/workflows/           # CI/CD pipeline
-├── Dockerfile                   # Container build
-├── Makefile                     # Build/run targets
-├── helmfile.yaml                # Multi-env deployment
-└── README.md                    # This file
+├── cmd/vk-nersc/               # Main Virtual Kubelet provider entrypoint
+├── pkg/provider/               # Provider lifecycle, staging, & dual-backend runtime
+├── pkg/iri/                    # NERSC IRI Facility API v2 client & async task poller
+├── pkg/superfacility/          # Legacy NERSC Superfacility API v1.2 client
+├── pkg/globus/                 # Direct Globus Auth & Transfer API client
+├── pkg/scripts/                # PSIJ JobSpec (IRI v2) & Slurm script (SFAPI) builders
+├── chart/                      # Helm chart (values, dev & prod profiles, templates)
+├── examples/                   # Example Kubernetes manifests, Airflow DAG, & smoke workflow
+├── scripts/                    # Credential & readiness diagnostics (check_iri.py, check_sfapi.py)
+├── docs/                       # Detailed operational & workload guides
+├── .github/workflows/          # CI/CD pipeline
+├── Dockerfile                  # Container build
+├── Makefile                    # Build, test, & local run targets
+├── helmfile.yaml               # Multi-environment Helmfile deployment
+└── README.md                   # This file
 ```
 
 ---
@@ -53,12 +69,26 @@ vk-provider-nersc/
 
 ```bash
 make build
-export SF_API_ENDPOINT=https://api.nersc.gov/api/v1.2
+export NERSC_API_BACKEND=iri
+export IRI_API_ENDPOINT=https://api.iri.nersc.gov/api/v2
 export VK_NODE_NAME=perlmutter-vk
 ./bin/vk-nersc
 ```
 
-Workloads provide their own Superfacility API client credentials through a Kubernetes Secret referenced by pod annotations. The provider exchanges those credentials for short-lived access tokens as needed.
+Or use `make run` (which defaults to `NERSC_API_BACKEND=iri` and allows environment overrides such as `NERSC_API_BACKEND=sfapi make run`).
+
+### Provider Environment Variables
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `NERSC_API_BACKEND` | `"iri"` (`"sfapi"` when only `SF_API_ENDPOINT` is set) | Default compute/filesystem backend (`"iri"` or `"sfapi"`). |
+| `IRI_API_ENDPOINT` | `"https://api.iri.nersc.gov/api/v2"` | Base URL for the NERSC IRI Facility API v2. |
+| `SF_API_ENDPOINT` | `"https://api.nersc.gov/api/v1.2"` | Base URL for the legacy NERSC Superfacility API v1.2. |
+| `VK_NODE_NAME` | `"perlmutter-vk"` | Registered Kubernetes Virtual Kubelet node name. |
+| `VK_KUBELET_LISTEN_ADDR` | `":10250"` | Kubelet HTTPS listen address for `kubectl logs` / metrics. |
+| `IRI_SCRATCH_BASE` | Unset (auto-discovered) | Optional concrete Perlmutter scratch base override before `/storage/locations` and `/account/whoami` discovery. |
+| `IRI_TRANSFER_LOCAL_ROOT` | Falls back to `SFAPI_TRANSFER_LOCAL_ROOT` | Provider-local directory root for single-file (`<= 5 MiB`) IRI filesystem staging (`transferMode=iri`). |
+| `SFAPI_TRANSFER_LOCAL_ROOT` | Unset | Provider-local directory root for legacy SFAPI utilities file staging (`transferMode=sfapi`). |
 
 ---
 
@@ -83,55 +113,54 @@ helm install vk-nersc ./chart -f chart/values-dev.yaml
 helm install vk-nersc ./chart -f chart/values-production.yaml
 ```
 
----
-
-## Deploy Both Dev & Prod with Helmfile
-
+### Deploy Both Dev & Prod with Helmfile
 ```bash
 helmfile apply
 ```
 
 ---
 
-## Workload Authentication
+## Workload Authentication & Backend Selection
 
-The provider does not use global Superfacility API credentials. Each workload must reference a Kubernetes Secret in the workload namespace. The preferred Secret shape matches the official SFAPI Python client key file:
+The provider does not hold global NERSC credentials. Every workload references a Kubernetes `Secret` in its own namespace.
+
+### 1. NERSC IRI Facility API v2 (`iri`, default)
+
+IRI API v2 authenticates requests with a static bearer token (`Authorization: Bearer <token>`). Verify your token and IRI resource discovery before submitting workloads using the zero-dependency diagnostic script:
 
 ```bash
-kubectl create secret generic sfapi-client \
-  --from-file=sf_api.json=./sf_api.json
+python3 scripts/check_iri.py --token-file ~/.ssh/nersc-token
 ```
 
-`sf_api.json` contains the SFAPI `client_id` and RSA JWK private key:
+Create a Secret in the workload namespace:
 
-```json
-{
-  "client_id": "<your_sfapi_client_id>",
-  "secret": {
-    "kty": "RSA",
-    "n": "...",
-    "e": "...",
-    "d": "...",
-    "p": "...",
-    "q": "...",
-    "dp": "...",
-    "dq": "...",
-    "qi": "..."
-  }
-}
+```bash
+kubectl create secret generic iri-bearer \
+  --from-file=bearer_token="$HOME/.ssh/nersc-token"
 ```
+
+(Or from an environment variable: `kubectl create secret generic iri-bearer --from-literal=bearer_token="$IRI_API_TOKEN"`.)
+
+Reference the Secret on your Pod, Job, or StatefulSet template:
 
 ```yaml
 metadata:
   annotations:
-    nersc.sf/credentialSecretName: "sfapi-client"
+    nersc.iri/credentialSecretName: "iri-bearer"
 ```
 
-`nersc.sf/credentialSecretKey` defaults to `sf_api.json`. The provider also supports Secrets with separate `client_id` and `jwk` keys. Access tokens are minted and refreshed in memory and are never written into generated Slurm scripts.
+When `nersc.iri/credentialSecretKey` (or `nersc.iri/tokenSecretKey`) is omitted, the `iri` backend reads `bearer_token`, `iri_token`, or `token`. Both `nersc.iri/*` and legacy `nersc.sf/*` credential annotations are accepted. Rotate the Secret before the bearer token expires.
 
-An existing SFAPI bearer token can be used directly instead. Store the raw token under the `bearer_token` key:
+### 2. Legacy Superfacility API v1.2 (`sfapi`, runtime-selectable)
+
+To run a Pod against the Superfacility API instead of IRI v2, either start the provider with `NERSC_API_BACKEND=sfapi` (`apiBackend: "sfapi"` in Helm) or annotate individual Pods with `nersc.vk/backend: "sfapi"`:
 
 ```bash
+# Option A: SFAPI OIDC private_key_jwt client credentials (exchanged in memory)
+kubectl create secret generic sfapi-client \
+  --from-file=sf_api.json=./sf_api.json
+
+# Option B: Existing SFAPI bearer token
 kubectl create secret generic sfapi-bearer \
   --from-literal=bearer_token="$SFAPI_BEARER_TOKEN"
 ```
@@ -139,29 +168,41 @@ kubectl create secret generic sfapi-bearer \
 ```yaml
 metadata:
   annotations:
-    nersc.sf/credentialSecretName: "sfapi-bearer"
+    nersc.vk/backend: "sfapi"
+    nersc.sf/credentialSecretName: "sfapi-client"
 ```
 
-To use a custom raw Secret key, set `nersc.sf/credentialSecretKey` to that key. `sf_api.json` itself is reserved for client credentials; raw bearer tokens are always read from their own Secret key. Supplied bearer tokens are used as-is and must be rotated before they expire. The older `token` key is not read: a Secret that still uses it fails with an error naming `bearer_token` as the replacement.
+On the `sfapi` backend, `nersc.sf/credentialSecretKey` defaults to `sf_api.json` (also supporting separate `client_id`/`jwk` keys or `bearer_token`). You can verify `sf_api.json` locally with `python3 scripts/check_sfapi.py`.
 
-To import credentials already generated by the Globus CLI and NERSC tooling, see [Using local Globus CLI and SFAPI tokens](docs/local-credentials.md). The accompanying script reads `~/.globus/cli/storage.db` and `~/.ssh/nersc-token` without printing their contents and runs a stage-in smoke test.
+To import tokens already generated by the Globus CLI (`~/.globus/cli/storage.db`) and NERSC tooling (`~/.ssh/nersc-token`), see [Using local Globus CLI and NERSC tokens](docs/local-credentials.md).
 
 ---
 
-## Slurm Resource Annotations
+## Backend, Execution, & Slurm Annotations
 
-By default, each pod is submitted as a conservative single-node Slurm job:
+### Runtime & IRI Annotations
 
-```bash
-#SBATCH --nodes=1
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4GB
-#SBATCH --time=00:30:00
-```
+| Annotation | Values / Default | Description |
+| --- | --- | --- |
+| `nersc.vk/backend` | `"iri"` \| `"sfapi"` | Optional per-Pod backend override; defaults to `NERSC_API_BACKEND` (`"iri"`). |
+| `nersc.vk/mainContainer` | First container name | Main container in multi-container sidecar Pods. |
+| `nersc.iri/credentialSecretName` | Secret name | Workload Secret holding the IRI bearer token (aliases: `nersc.iri/tokenSecretName`, `nersc.sf/credentialSecretName`). |
+| `nersc.iri/credentialSecretKey` | `bearer_token` (`iri_token`, `token`) | Optional explicit data key in the credential Secret (alias: `nersc.iri/tokenSecretKey`). |
+| `nersc.iri/computeResource` | `"jobs"` | Optional IRI compute resource name or UUID (`"perlmutter"` aliases to `"jobs"`). |
+| `nersc.iri/filesystemResource` | Path-inferred (`"scratch"`) | Optional IRI filesystem resource name or UUID (`"scratch"`, `"cfs"`, `"common"`, `"homes"`, `"dtns"`). |
+| `nersc.iri/executionMode` | `"podman-hpc"` \| `"native-container"` | `"podman-hpc"` (default) launches `podman-hpc` / `srun` / `podman-hpc pod` via `/bin/bash -lc` in PSIJ `JobSpec` for full Slurm parity; `"native-container"` populates `JobSpec.Container` for single-container Pods. |
 
-Set Slurm-specific resource needs on the pod annotations. Kubernetes CPU/memory requests are useful for Kubernetes scheduling metadata, but they do not express Slurm topology such as node count, tasks per node, GPU layout, or walltime.
+### Automatic Scratch Path Discovery (`iri` backend)
 
-By default, the provider runs the container once with `podman-hpc run` inside the Slurm allocation. Set `nersc.slurm/launcher: "srun"` when the pod should be launched as Slurm ranks. In that mode, the container command is the per-rank payload; do not wrap it in another `srun podman-hpc run`.
+PSIJ `JobSpec` working directories and stdout paths require concrete absolute filesystem paths (shell variables like `$SCRATCH` are not expanded by `slurmstepd`). On the `iri` backend:
+
+1. If `nersc.iri/scratchBase` (or `IRI_SCRATCH_BASE`) is a concrete absolute path, the provider uses it directly.
+2. Otherwise, when external data staging does not require an explicit path, the provider resolves the user's Perlmutter scratch path per token via `GET /storage/locations/{scratch_id}?logicalpath=scratch`, falling back to `GET /account/whoami` (`/pscratch/sd/<u[0]>/<username>`).
+3. Before calling `POST /compute/job/{jobs_id}`, the provider creates the job's scratch directory via `POST /filesystem/mkdir/{scratch_id}` (`{"parent": true}`).
+
+### Slurm Resource Annotations
+
+By default, each Pod is submitted as a conservative single-node job (`1` node, `1` CPU per task, `4GB` memory, `00:30:00` walltime). Both the `iri` backend (PSIJ `JobSpec` `ResourceSpecV1`, `JobAttributes`, and `custom_attributes`) and the `sfapi` backend (`#SBATCH` directives) consume the same `nersc.slurm/*` annotations:
 
 ```yaml
 metadata:
@@ -180,36 +221,34 @@ metadata:
     nersc.slurm/constraint: "gpu"
 ```
 
-Supported Slurm annotations:
-
 | Annotation | Description |
 | --- | --- |
-| `nersc.slurm/nodes` | `#SBATCH --nodes`; defaults to `1`. |
-| `nersc.slurm/ntasks` | `#SBATCH --ntasks`; omitted by default. |
-| `nersc.slurm/tasks-per-node` | `#SBATCH --ntasks-per-node`; omitted by default. |
-| `nersc.slurm/cpus-per-task` | `#SBATCH --cpus-per-task`; defaults to `1`. |
-| `nersc.slurm/gpus` | `#SBATCH --gpus`; mutually exclusive with `gpus-per-node`. |
-| `nersc.slurm/gpus-per-node` | `#SBATCH --gpus-per-node`; mutually exclusive with `gpus`. |
-| `nersc.slurm/gpus-per-task` | `srun --gpus-per-task`; requires `nersc.slurm/launcher: "srun"`. |
-| `nersc.slurm/launcher` | Rank launcher for the container command. Use `srun` for rank-launched pods; defaults to `none`. |
-| `nersc.slurm/mem` | `#SBATCH --mem`; defaults to `4GB`. |
-| `nersc.slurm/time` | `#SBATCH --time`; defaults to `00:30:00`. |
-| `nersc.slurm/partition` | `#SBATCH --partition`; omitted by default. Prefer `nersc.slurm/qos` and `nersc.slurm/constraint` on Perlmutter unless you know a partition is required. |
-| `nersc.slurm/qos` | `#SBATCH --qos`; omitted by default. |
-| `nersc.slurm/constraint` | `#SBATCH --constraint`; omitted by default. |
-| `nersc.slurm/account` | `#SBATCH --account`; omitted by default. The provider also sends this value as the Superfacility API job `project`. |
-| `nersc.slurm/workdir` | `#SBATCH --chdir`; defaults to the pod's scratch directory when `nersc.sf/scratchBase` is a concrete absolute path. The provider creates that directory before submission because Slurm applies `--chdir` before the batch script runs. |
-| `nersc.slurm/output` | `#SBATCH --output`; defaults to `<pod name>.out`, relative to the work directory. Slurm filename patterns such as `%x-%j.out` are rejected, because the log fallback cannot resolve them. |
+| `nersc.slurm/nodes` | Node count (`--nodes` / PSIJ `node_count`); defaults to `1`. |
+| `nersc.slurm/ntasks` | Total tasks (`--ntasks` / PSIJ `process_count`); omitted by default. |
+| `nersc.slurm/tasks-per-node` | Tasks per node (`--ntasks-per-node` / PSIJ `processes_per_node`); omitted by default. |
+| `nersc.slurm/cpus-per-task` | CPUs per task (`--cpus-per-task` / PSIJ `cpu_cores_per_process`); defaults to `1`. |
+| `nersc.slurm/gpus` | Total GPUs (`--gpus`); mutually exclusive with `gpus-per-node`. |
+| `nersc.slurm/gpus-per-node` | GPUs per node (`--gpus-per-node`); mutually exclusive with `gpus`. |
+| `nersc.slurm/gpus-per-task` | `srun --gpus-per-task` (PSIJ `gpu_cores_per_process`); requires `nersc.slurm/launcher: "srun"`. |
+| `nersc.slurm/launcher` | Rank launcher for the container command. Set `srun` for rank-launched MPI/GPU pods; defaults to `none`. |
+| `nersc.slurm/mem` | Memory allocation (`--mem` / PSIJ `memory` in bytes); defaults to `4GB`. |
+| `nersc.slurm/time` | Walltime (`--time` / PSIJ `duration` in seconds); defaults to `00:30:00`. |
+| `nersc.slurm/partition` | Queue/partition (`--partition`); omitted by default. Prefer `nersc.slurm/qos` and `nersc.slurm/constraint` on Perlmutter. |
+| `nersc.slurm/qos` | Slurm QOS (`--qos` / PSIJ `queue_name`); omitted by default. |
+| `nersc.slurm/constraint` | Node feature constraint (`--constraint` / PSIJ `custom_attributes["constraint"]`, e.g. `cpu` or `gpu`). |
+| `nersc.slurm/account` | NERSC project/account (`--account` / PSIJ `account`). |
+| `nersc.slurm/workdir` | Job working directory (`--chdir` / PSIJ `directory`); defaults to the Pod's resolved scratch directory and is pre-created via `mkdir` before submission. |
+| `nersc.slurm/output` | Output filename (`--output` / PSIJ `stdout_path`); defaults to `<pod name>.out` inside the work directory. Slurm `%` patterns such as `%x-%j.out` are rejected so log streaming can locate the file deterministically. |
 
-Invalid annotation values fail pod submission before the Slurm job is created.
+Invalid annotation values fail Pod submission before any remote job is created.
 
 ### Example: 2 GPU Nodes, 8 GPU Ranks
 
-Create the per-workload credential Secret, then submit a Kubernetes `Job` that targets the virtual Perlmutter node. Replace the Slurm account, client credentials, and image with values for your account and workload.
+Create the per-workload IRI bearer token Secret, then submit a Kubernetes `Job` targeting the virtual Perlmutter node:
 
 ```bash
-kubectl create secret generic sfapi-client \
-  --from-file=sf_api.json=./sf_api.json
+kubectl create secret generic iri-bearer \
+  --from-file=bearer_token="$HOME/.ssh/nersc-token"
 ```
 
 ```yaml
@@ -222,7 +261,7 @@ spec:
     metadata:
       annotations:
         nersc.slurm/account: "m1234"
-        nersc.sf/credentialSecretName: "sfapi-client"
+        nersc.iri/credentialSecretName: "iri-bearer"
         nersc.slurm/nodes: "2"
         nersc.slurm/ntasks: "8"
         nersc.slurm/tasks-per-node: "4"
@@ -265,10 +304,7 @@ Behind the scenes:
 kubectl apply
      |
      v
-Kubernetes API server
-     |
-     v
-Job controller creates Pod
+Kubernetes API server -> Job controller creates Pod
      |
      v
 Scheduler binds Pod to virtual node: perlmutter-vk
@@ -276,73 +312,32 @@ Scheduler binds Pod to virtual node: perlmutter-vk
      v
 Virtual Kubelet calls NERSC provider CreatePod
      |
-     +--> read workload Secret: nersc.sf/credentialSecretName
+     +--> read workload Secret: nersc.iri/credentialSecretName
      |
-     +--> build Slurm batch script from Pod spec and annotations
+     +--> resolve concrete scratch path (/storage/locations or /account/whoami)
+     |    & pre-create workdir via POST /filesystem/mkdir/{scratch_id}
      |
-     v
-Superfacility API job submission
-     |
-     v
-Slurm queue on Perlmutter
+     +--> build PSIJ JobSpec (srun --ntasks=8 --ntasks-per-node=4
+     |    --cpus-per-task=16 --gpus-per-task=1 podman-hpc run ...)
      |
      v
-2 GPU nodes allocated
+IRI API v2 POST /compute/job/{jobs_id} (with Idempotency-Key)
      |
      v
-srun launches 8 podman-hpc container ranks
+Perlmutter Slurm allocation (2 GPU nodes, 8 ranks, 1 GPU/rank)
+     |
+     v
+Provider polls GET /compute/status/{jobs_id}/{job_id}
+& streams logs via POST /filesystem/{view,tail}/{scratch_id}
 ```
-
-```text
-Kubernetes Job annotations
-  nersc.slurm/account:        "m1234"
-  nersc.slurm/nodes:          "2"
-  nersc.slurm/ntasks:         "8"
-  nersc.slurm/tasks-per-node: "4"
-  nersc.slurm/gpus-per-node:  "4"
-  nersc.slurm/gpus-per-task:  "1"
-  nersc.slurm/launcher:       "srun"
-          |
-          v
-Slurm allocation
-  #SBATCH --account=m1234
-  #SBATCH --nodes=2
-  #SBATCH --ntasks=8
-  #SBATCH --ntasks-per-node=4
-  #SBATCH --gpus-per-node=4
-          |
-          v
-Rank launcher
-  srun --ntasks=8 --ntasks-per-node=4 --cpus-per-task=16 --gpus-per-task=1 podman-hpc run ...
-          |
-          v
-Runtime layout
-  node 1: rank 0 -> GPU 0   rank 1 -> GPU 1   rank 2 -> GPU 2   rank 3 -> GPU 3
-  node 2: rank 4 -> GPU 0   rank 5 -> GPU 1   rank 6 -> GPU 2   rank 7 -> GPU 3
-```
-
-1. The Kubernetes API server stores the `Job`; the Kubernetes Job controller creates a Pod from the job template.
-2. The Kubernetes scheduler sees `nodeSelector.kubernetes.io/hostname: perlmutter-vk` and binds the Pod to the virtual node served by this provider.
-3. Virtual Kubelet calls the NERSC provider's `CreatePod` for that Pod.
-4. The provider reads `nersc.sf/credentialSecretName` from the Pod annotations and loads that Secret from the workload namespace. It either uses the supplied SFAPI bearer token or exchanges the SFAPI client credentials for a short-lived access token used only for this workload's Superfacility API calls.
-5. The provider translates the Pod into a Slurm batch script. The annotations above render allocation directives for two GPU nodes and a rank launcher equivalent to:
-
-```bash
-srun --ntasks=8 --ntasks-per-node=4 --cpus-per-task=16 --gpus-per-task=1 podman-hpc run --rm registry.example.com/cuda-runtime:latest ...
-```
-
-6. The provider submits the script to the Superfacility API, which submits the job to Slurm on Perlmutter.
-7. Slurm allocates two GPU nodes. `srun` starts eight ranks total, four ranks per node, with one GPU per rank.
-8. Each rank runs the container command and prints its Slurm rank, local rank, `CUDA_VISIBLE_DEVICES`, and visible GPU information.
-9. The provider polls the Superfacility API for job status and maps Slurm state back to Kubernetes Pod phase. `kubectl logs job/perlmutter-gpu-ranks` retrieves the Slurm job logs through the provider.
 
 ---
 
 ## Sidecar Containers
 
-Multi-container pods run as one Slurm job and one `podman-hpc pod` on the allocated compute node. The main container is the first container by default; set `nersc.vk/mainContainer` to choose a different one. Other containers are sidecars, started before the main container and cleaned up when the main container exits.
+Multi-container Pods run as one Perlmutter job and one `podman-hpc pod` on the allocated compute node. The main container is the first container by default; set `nersc.vk/mainContainer` to choose a different one. Other containers run as sidecars started before the main container and cleaned up when the main container exits.
 
-Do not set `nersc.slurm/launcher: "srun"` for sidecar pods. The rank launcher is for replicated single-container workloads, not supporting services.
+Do not set `nersc.slurm/launcher: "srun"` for sidecar Pods. The rank launcher is for replicated single-container workloads, not supporting services.
 
 ```yaml
 apiVersion: v1
@@ -351,7 +346,7 @@ metadata:
   name: compute-with-sidecar
   annotations:
     nersc.slurm/account: "m1234"
-    nersc.sf/credentialSecretName: "sfapi-client"
+    nersc.iri/credentialSecretName: "iri-bearer"
     nersc.vk/mainContainer: "worker"
     nersc.slurm/nodes: "1"
     nersc.slurm/time: "00:30:00"
@@ -373,9 +368,8 @@ spec:
 
 ## StatefulSet Usage
 
-StatefulSets are supported with **stable scratch paths** and **per-replica data staging**.
+StatefulSets are supported with **stable per-ordinal scratch paths** and **per-replica data staging**.
 
-### Example
 ```yaml
 apiVersion: apps/v1
 kind: StatefulSet
@@ -393,13 +387,13 @@ spec:
         app: hpc-stateful
       annotations:
         nersc.slurm/account: "m1234"
-        nersc.sf/credentialSecretName: "sfapi-client"
-        nersc.sf/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
+        nersc.iri/credentialSecretName: "iri-bearer"
+        nersc.iri/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
         globus.api/inputSource: "globus://source-collection-id/path/to/data"
         globus.api/outputDest: "globus://destination-collection-id/path/to/output"
         globus.api/credentialSecretName: "globus-client"
         globus.api/stagingCollectionID: "nersc-collection-id"
-        nersc.sf/stageOut: "true"
+        nersc.iri/stageOut: "true"
     spec:
       nodeSelector:
         kubernetes.io/hostname: perlmutter-vk
@@ -421,89 +415,97 @@ spec:
 
 ## PVC Integration & Optional Data Staging
 
-By default, workloads run directly against their Perlmutter scratch paths and no data transfer is started. This is the right mode when inputs already exist on scratch and outputs should remain there.
+By default, workloads run directly against their Perlmutter scratch paths and no data transfer is started. Add Pod annotations to opt into stage-in and/or stage-out.
 
-Add pod annotations to opt into stage-in/out. `nersc.sf/transferMode` defaults to `globus`, which is the best fit for directory-scale endpoint-to-endpoint transfers:
+### Mode 1: Direct Globus Transfer API (`transferMode: "globus"`, default)
+
+`globus` mode uses Globus Auth and the Globus Transfer API directly and is recommended for directory-scale or multi-file transfers of any size:
 
 ```yaml
 metadata:
   annotations:
-    nersc.sf/credentialSecretName: "sfapi-client"
-    nersc.sf/transferMode: "globus"
-    nersc.sf/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
+    nersc.iri/credentialSecretName: "iri-bearer"
+    nersc.iri/transferMode: "globus"
+    nersc.iri/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
     globus.api/inputSource: "globus://source-collection-id/path/to/input"
     globus.api/outputDest: "globus://destination-collection-id/path/to/output"
-    nersc.sf/stageOut: "true"
+    nersc.iri/stageOut: "true"
     globus.api/credentialSecretName: "globus-client"
     globus.api/stagingCollectionID: "nersc-collection-id"
 ```
 
-VK will:
-1. Stage input data from `globus.api/inputSource` to the selected scratch staging path before Slurm job submission
-2. Mount scratch paths in the container via `--volume`
-3. Start output staging to `globus.api/outputDest` after the Slurm job succeeds when `nersc.sf/stageOut` is `true`
-4. Keep the pod in `Running` with reason `StageOutRunning` until output transfer completes
+Virtual Kubelet will:
+1. Stage input data from `globus.api/inputSource` to the concrete Perlmutter scratch volume path before job submission.
+2. Mount scratch paths in the container via `--volume`.
+3. Start output staging to `globus.api/outputDest` after the compute job succeeds when `nersc.iri/stageOut` is `"true"`.
+4. Keep the Pod in `Running` (`StageOutRunning`) until the Globus transfer completes.
 
-Globus URIs use the form `globus://<collection-uuid>/<collection-relative-path>`. Direct API mode requires Globus collection UUIDs; SFAPI shortcuts such as `dtn`, `hpss`, and `perlmutter` are not supported.
+Globus URIs use collection UUIDs (`globus://<collection-uuid>/<collection-relative-path>`). See [Globus staging](docs/globus-staging.md) for `globus.api/credentialSecretName` formats (`bearer_token`, `refresh_token`, or `client_id`/`client_secret`) and GCS v5 dependent scopes.
 
-Globus credentials are separate from the SFAPI credentials used for job submission. The workload-namespaced `globus.api/credentialSecretName` Secret can contain a Transfer API `bearer_token`, a `refresh_token` with its confidential client credentials, or `client_id`/`client_secret` for the OAuth client-credentials grant. Obtained access tokens are cached only in memory. See [Globus staging](docs/globus-staging.md) for Secret formats, credential precedence, and GCS v5 dependent scopes.
+### Mode 2: IRI v2 Inline Filesystem Staging (`transferMode: "iri"`)
 
-Set `nersc.sf/transferMode: "sfapi"` to use the Superfacility API file utilities instead of Globus. This mode supports single-file upload/download between a provider-local directory and Perlmutter, so the provider deployment must set `SFAPI_TRANSFER_LOCAL_ROOT` through the Helm `sfapiTransferLocalRoot` value and mount any shared Airflow/provider volume at that path. Because SFAPI utility paths are concrete remote filesystem paths, `nersc.sf/scratchBase` must also be set to an absolute NERSC path such as `/pscratch/sd/a/alice/vk-provider-nersc`; `$SCRATCH` shell expansion is not available to the upload/download API.
+For small single-file inputs and outputs (`<= 5 MiB`), set `nersc.iri/transferMode: "iri"`. The provider stages individual files between `IRI_TRANSFER_LOCAL_ROOT` (Helm `iriTransferLocalRoot`) and Perlmutter via IRI API v2 `POST /filesystem/{mkdir,upload,download}/{fs_id}` and async task polling:
 
 ```yaml
 metadata:
   annotations:
-    nersc.sf/credentialSecretName: "sfapi-client"
-    nersc.sf/transferMode: "sfapi"
-    nersc.sf/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
-    nersc.sf/inputSource: "inputs/config.json"
-    nersc.sf/outputDest: "outputs/result.json"
-    nersc.sf/stageOut: "true"
+    nersc.iri/credentialSecretName: "iri-bearer"
+    nersc.iri/transferMode: "iri"
+    nersc.iri/scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
+    nersc.iri/inputSource: "inputs/config.json"
+    nersc.iri/outputDest: "outputs/result.json"
+    nersc.iri/stageOut: "true"
 ```
 
-In SFAPI mode, `inputSource` and `outputDest` are paths under `SFAPI_TRANSFER_LOCAL_ROOT`. Stage-in creates the selected remote scratch directory, uploads the input file using the same basename, and stage-out downloads the matching file from the selected scratch volume back under `SFAPI_TRANSFER_LOCAL_ROOT`.
+> **Legacy `sfapi` compatibility:** On the `iri` backend, `transferMode: "sfapi"` automatically uses the same IRI v2 filesystem upload/download flow (`<= 5 MiB`, falling back to `SFAPI_TRANSFER_LOCAL_ROOT` if `IRI_TRANSFER_LOCAL_ROOT` is unset). On the `sfapi` backend (`nersc.vk/backend: "sfapi"` or `NERSC_API_BACKEND=sfapi`), `transferMode: "sfapi"` uses Superfacility `/utilities/{upload,download}` under `SFAPI_TRANSFER_LOCAL_ROOT`.
 
-### Staging annotations
+### Staging Annotations Reference
+
+Both `nersc.iri/*` and legacy `nersc.sf/*` prefixes are accepted for all NERSC staging annotations:
 
 | Annotation | Required | Description |
 | --- | --- | --- |
-| `nersc.sf/credentialSecretName` | Yes | Kubernetes Secret containing SFAPI client credentials or a bearer token for this pod. |
-| `nersc.sf/credentialSecretKey` | No | Secret key containing SFAPI credential JSON or a raw bearer token; defaults to `sf_api.json`, with automatic fallback to `bearer_token`. |
-| `nersc.sf/transferMode` | No | `globus` (default) or `sfapi`. |
-| `nersc.sf/scratchBase` | Required for `transferMode=globus` or `sfapi` | Concrete absolute NERSC base path for per-pod scratch staging. Shell expansion is unavailable to either remote API. |
-| `nersc.sf/inputSource` | No | Provider-local input file under `SFAPI_TRANSFER_LOCAL_ROOT` in SFAPI mode. Also accepted as a legacy fallback in Globus mode. |
-| `nersc.sf/outputDest` | Required for SFAPI stage-out | Provider-local destination file under `SFAPI_TRANSFER_LOCAL_ROOT`. Also accepted as a legacy fallback in Globus mode. |
-| `nersc.sf/stageOut` | No | Set to `true` to enable output staging. |
-| `nersc.sf/inputVolume` | Required for input staging with multiple volumes | Volume name whose scratch path should receive staged input. |
-| `nersc.sf/outputVolume` | Required for output staging with multiple volumes | Volume name whose scratch path should supply staged output. |
-| `nersc.sf/stageVolume` | No | Shared fallback volume name for both input and output staging. If omitted with one volume, that volume is used. If omitted with no volumes, the pod scratch base is used. |
-| `globus.api/credentialSecretName` | Required for Globus staging | Workload-namespaced Secret containing client credentials, an access/bearer token, or a refresh token. |
-| `globus.api/credentialSecretKey` | No | Secret key holding Globus credential JSON. If unset, `globus.json` is read when present, otherwise separate `client_id`, `client_secret`, `bearer_token`, and `refresh_token` keys are used. |
+| `nersc.iri/credentialSecretName` | Yes | Workload Secret containing the NERSC IRI bearer token (or SFAPI credentials when using `sfapi`). |
+| `nersc.iri/credentialSecretKey` | No | Secret key holding the credential; defaults to `bearer_token` / `iri_token` / `token` on `iri` (or `sf_api.json` / `bearer_token` on `sfapi`). |
+| `nersc.iri/transferMode` | No | `globus` (default), `iri` (`<= 5 MiB` single-file IRI staging), or `sfapi`. |
+| `nersc.iri/scratchBase` | Required when staging is enabled | Concrete absolute NERSC scratch path (e.g. `/pscratch/sd/a/alice/vk-provider-nersc`). Auto-discovered on `iri` when staging is disabled. |
+| `nersc.iri/inputSource` | No | Provider-local input file under `IRI_TRANSFER_LOCAL_ROOT` in `iri` mode (or `SFAPI_TRANSFER_LOCAL_ROOT` in `sfapi` mode). |
+| `nersc.iri/outputDest` | Required for `iri`/`sfapi` stage-out | Provider-local destination file under `IRI_TRANSFER_LOCAL_ROOT` (or `SFAPI_TRANSFER_LOCAL_ROOT`). |
+| `nersc.iri/stageOut` | No | Set to `"true"` to enable output staging after job completion. |
+| `nersc.iri/inputVolume` | With multiple volumes | Volume name whose scratch path receives staged input. |
+| `nersc.iri/outputVolume` | With multiple volumes | Volume name whose scratch path supplies staged output. |
+| `nersc.iri/stageVolume` | No | Shared fallback volume name for both input and output staging. |
+| `globus.api/credentialSecretName` | Required for Globus staging | Workload Secret containing Globus client credentials, a bearer token, or a refresh token. |
+| `globus.api/credentialSecretKey` | No | Secret key holding Globus JSON (`globus.json` when present; otherwise separate `client_id`, `client_secret`, `bearer_token`, `refresh_token` keys). |
 | `globus.api/inputSource` | No | `globus://<collection-uuid>/<collection-relative-path>` source for stage-in. |
 | `globus.api/outputDest` | Required for Globus stage-out | `globus://<collection-uuid>/<collection-relative-path>` destination. |
-| `globus.api/stagingCollectionID` | Required for Globus staging | Globus collection UUID exposing `nersc.sf/scratchBase`. |
-| `globus.api/scope` | No | Globus Auth scope; defaults to the Transfer API `all` scope. Set the dependent scope returned by `ConsentRequired` for mapped collections. |
+| `globus.api/stagingCollectionID` | Required for Globus staging | Globus collection UUID exposing `nersc.iri/scratchBase`. |
+| `globus.api/scope` | No | Globus Auth scope; defaults to Transfer `all` scope. Set dependent `data_access` scopes when required by GCS v5 mapped collections. |
 
-Current staging annotations are read from the pod template. PVCs are still supported as Kubernetes volumes, but PVC annotations are not read directly by this provider unless they are copied onto the pod.
+Current staging annotations are read from the Pod template. PVCs are supported as Kubernetes volumes, but annotations on PVC objects themselves are not read directly unless copied onto the Pod template.
 
 ---
 
-## Examples
+## Examples & Diagnostic Scripts
 
-See the [`examples/`](examples/) directory for:
+See [`examples/`](examples/) and [`scripts/`](scripts/) for:
 
-- `sfapi-client-secret.yaml` — per-workload Superfacility client credential Secret
-- `sfapi-bearer-token-secret.yaml` — existing Superfacility API bearer token Secret
-- `run-local-globus-workflow.sh` — stage-in smoke test for the Globus staging integration using local Globus CLI and SFAPI tokens
-- `globus-client-secret.yaml` — per-workload Globus confidential-client Secret
-- `globus-bearer-token-secret.yaml` — existing Transfer API bearer token Secret
-- `globus-refresh-token-secret.yaml` — refresh token plus confidential-client Secret
-- `pod-simple.yaml` — basic pod
-- `pod-multi.yaml` — multi-container pod
-- `pod-pvc.yaml` — PVC with data staging
-- `statefulset.yaml` — HPC StatefulSet
-- `job.yaml` — batch job
-- `deploy.yaml` — direct VK deployment without Helm
+- `scripts/check_iri.py` — zero-dependency Python 3 readiness check for IRI API v2 (`/compute/resources`, `/filesystem/resources`, `/account/whoami`, `/account/projects`)
+- `scripts/check_sfapi.py` — Superfacility API `sf_api.json` credential verification script
+- `examples/iri-bearer-token-secret.yaml` — per-workload NERSC IRI bearer token Secret
+- `examples/sfapi-client-secret.yaml` — legacy Superfacility OIDC client credential Secret
+- `examples/sfapi-bearer-token-secret.yaml` — legacy Superfacility bearer token Secret
+- `examples/run-local-globus-workflow.sh` — end-to-end Globus stage-in + Perlmutter smoke test supporting both `NERSC_API_BACKEND=iri` and `NERSC_API_BACKEND=sfapi`
+- `examples/globus-client-secret.yaml` — Globus confidential-client Secret
+- `examples/globus-bearer-token-secret.yaml` — Globus Transfer API bearer token Secret
+- `examples/globus-refresh-token-secret.yaml` — Globus refresh token + confidential-client Secret
+- `examples/pod-simple.yaml` — basic single-container Pod
+- `examples/pod-multi.yaml` — multi-container sidecar Pod
+- `examples/pod-pvc.yaml` — PVC-backed Pod with Globus stage-in/out
+- `examples/statefulset.yaml` — HPC StatefulSet with per-replica scratch & staging
+- `examples/job.yaml` — Kubernetes batch Job
+- `examples/airflow_perlmutter_validation_dag.py` — Apache Airflow `KubernetesPodOperator` validation DAG
+- `examples/deploy.yaml` — standalone Virtual Kubelet Deployment manifest without Helm
 
 ---
 
@@ -519,4 +521,4 @@ The `.github/workflows/ci.yml` pipeline:
 
 ## License
 
-MIT 
+MIT

@@ -9,14 +9,26 @@ metadata:
   name: vk-nersc-role
 rules:
 - apiGroups: [""]
-  resources: ["pods", "pods/log", "persistentvolumeclaims"]
+  resources: ["pods", "pods/log", "persistentvolumeclaims", "configmaps", "services"]
   verbs: ["get", "list", "watch"]
 - apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["delete"]
+- apiGroups: [""]
+  resources: ["pods/status"]
+  verbs: ["update", "patch"]
+- apiGroups: [""]
   resources: ["secrets"]
-  verbs: ["get"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
 - apiGroups: [""]
   resources: ["nodes"]
   verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["nodes/status"]
+  verbs: ["update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -51,7 +63,28 @@ spec:
         image: ghcr.io/dingp/vk-provider-nersc:latest
         imagePullPolicy: IfNotPresent
         env:
+        - name: NERSC_API_BACKEND
+          value: "iri"
+        - name: IRI_API_ENDPOINT
+          value: "https://api.iri.nersc.gov/api/v2"
         - name: SF_API_ENDPOINT
           value: "https://api.nersc.gov/api/v1.2"
         - name: VK_NODE_NAME
           value: "perlmutter-vk"
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: VK_KUBELET_LISTEN_ADDR
+          value: ":10250"
+        # Optional settings when using local file staging or overriding scratch discovery:
+        # - name: IRI_TRANSFER_LOCAL_ROOT
+        #   value: "/var/lib/vk-nersc/staging"
+        # - name: SFAPI_TRANSFER_LOCAL_ROOT
+        #   value: "/var/lib/vk-nersc/staging"
+        # - name: IRI_SCRATCH_BASE
+        #   value: "/pscratch/sd/a/alice/vk-provider-nersc"
+        ports:
+        - name: kubelet
+          containerPort: 10250
+          protocol: TCP

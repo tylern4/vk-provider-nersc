@@ -1,13 +1,13 @@
 # Running MPI Workloads on Perlmutter via Virtual Kubelet
 
 ## Overview
-MPI workloads require multiple processes communicating over a network.
-On Perlmutter, this is typically done via Slurm's `srun`.
+MPI and distributed GPU workloads require multiple ranks communicating across Perlmutter's Slingshot interconnect.
+On Perlmutter, ranks are launched via Slurm's `srun`.
 
-With the VK provider, you can:
-- Schedule an MPI job from Kubernetes
-- Have VK translate it into a Slurm job
-- Run containers with `podman-hpc` inside the allocation
+With the Virtual Kubelet provider, you can:
+- Schedule multi-node MPI/GPU workloads from Kubernetes
+- Translate the Pod into an IRI API v2 PSIJ `JobSpec` (default `iri` backend) or a Slurm batch script (`sfapi` backend)
+- Run containers with `podman-hpc` inside the Perlmutter Slurm allocation
 - Use `nersc.slurm/launcher: "srun"` to launch one container rank per Slurm task
 
 ## Example Pod Spec: 2 GPU Nodes, 8 Ranks
@@ -18,7 +18,7 @@ metadata:
   name: gpu-rank-test
   annotations:
     nersc.slurm/account: "m1234"
-    nersc.sf/credentialSecretName: "sfapi-client"
+    nersc.iri/credentialSecretName: "iri-bearer"
     nersc.slurm/nodes: "2"
     nersc.slurm/ntasks: "8"
     nersc.slurm/tasks-per-node: "4"
@@ -47,15 +47,15 @@ spec:
         memory: "8Gi"
 ```
 
-The provider renders this as a Slurm batch job with a rank launcher similar to:
+On both the `iri` backend (default `nersc.iri/executionMode: "podman-hpc"` inside PSIJ `JobSpec`) and the `sfapi` backend, the provider executes a rank launcher inside the allocation equivalent to:
 
 ```bash
 srun --ntasks=8 --ntasks-per-node=4 --cpus-per-task=16 --gpus-per-task=1 podman-hpc run --rm ...
 ```
 
 ## Notes
-- Ensure your container image has MPI libraries compatible with Perlmutter.
-- Use `nersc.slurm/launcher: "srun"` for Slurm-managed ranks.
-- Keep the pod command as the per-rank command. The provider adds `srun` and `podman-hpc run`.
-- Slurm topology and walltime are controlled by `nersc.slurm/*` pod annotations.
-- Kubernetes resource requests do not replace Slurm annotations for multi-node MPI layout.
+- Ensure your container image has MPI libraries compatible with Perlmutter (`podman-hpc --mpi` flags can be added where required by your image).
+- Use `nersc.slurm/launcher: "srun"` for Slurm-managed ranks (`nersc.iri/executionMode: "native-container"` is for single-container non-`srun` jobs only).
+- Keep the Pod command as the per-rank payload; the provider adds `srun` and `podman-hpc run`.
+- Slurm topology and walltime are controlled by `nersc.slurm/*` Pod annotations (`nodes`, `ntasks`, `tasks-per-node`, `cpus-per-task`, `gpus*`, `mem`, `time`, `qos`, `constraint`, `account`).
+- Kubernetes resource requests do not replace `nersc.slurm/*` annotations for multi-node MPI layout.

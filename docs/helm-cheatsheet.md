@@ -10,37 +10,58 @@ helm install vk-nersc ./chart -f chart/values-dev.yaml
 helm install vk-nersc ./chart -f chart/values-production.yaml
 ```
 
-## Create a Workload Credential Secret
-```bash
-kubectl create secret generic sfapi-client \
-  --from-file=sf_api.json=./sf_api.json
+## Backend Configuration Values
 
+By default, the Helm chart configures the provider to use the **NERSC IRI Facility API v2** (`apiBackend: "iri"`, `iriApiEndpoint: "https://api.iri.nersc.gov/api/v2"`), while keeping `sfApiEndpoint: "https://api.nersc.gov/api/v1.2"` available for per-Pod `nersc.vk/backend: "sfapi"` selection or `--set apiBackend=sfapi`:
+
+```bash
+# Default IRI v2 backend with an optional default scratch base override
+helm upgrade --install vk-nersc ./chart \
+  --set apiBackend=iri \
+  --set iriScratchBase=/pscratch/sd/a/alice/vk-provider-nersc
+
+# Legacy Superfacility API v1.2 default backend
+helm upgrade --install vk-nersc ./chart \
+  --set apiBackend=sfapi
+```
+
+## Create Workload Credential Secrets
+
+### NERSC IRI Bearer Token Secret (default `iri` backend)
+```bash
+kubectl create secret generic iri-bearer \
+  --from-file=bearer_token="$HOME/.ssh/nersc-token"
+```
+
+(Or directly from an environment variable: `kubectl create secret generic iri-bearer --from-literal=bearer_token="$IRI_API_TOKEN"`.)
+
+### Globus Staging Secret (optional)
+```bash
+# Client credentials
 kubectl create secret generic globus-client \
   --from-literal=client_id="$GLOBUS_CLIENT_ID" \
   --from-literal=client_secret="$GLOBUS_CLIENT_SECRET"
-```
 
-To use an existing SFAPI bearer token instead of client credentials:
-
-```bash
-kubectl create secret generic sfapi-bearer \
-  --from-literal=bearer_token="$SFAPI_BEARER_TOKEN"
-```
-
-Alternatively, create the same referenced Secret from a Transfer API bearer token:
-
-```bash
+# Or Transfer API bearer token
 kubectl create secret generic globus-client \
   --from-literal=bearer_token="$GLOBUS_BEARER_TOKEN"
-```
 
-Or from a refresh token and its confidential client:
-
-```bash
+# Or refresh token + confidential client
 kubectl create secret generic globus-client \
   --from-literal=client_id="$GLOBUS_CLIENT_ID" \
   --from-literal=client_secret="$GLOBUS_CLIENT_SECRET" \
   --from-literal=refresh_token="$GLOBUS_REFRESH_TOKEN"
+```
+
+### Legacy Superfacility API Secrets (`sfapi` backend)
+```bash
+# OIDC client credentials
+kubectl create secret generic sfapi-client \
+  --from-file=sf_api.json=./sf_api.json
+
+# Or existing SFAPI bearer token
+kubectl create secret generic sfapi-bearer \
+  --from-literal=bearer_token="$SFAPI_BEARER_TOKEN"
 ```
 
 ## Enable StatefulSet via Helm Values
@@ -50,8 +71,10 @@ statefulset:
   name: hpc-stateful
   replicas: 3
   account: m1234
-  credentialSecretName: sfapi-client
-  credentialSecretKey: sf_api.json
+  backend: "" # Optional per-StatefulSet override ("iri" or "sfapi")
+  credentialSecretName: iri-bearer
+  credentialSecretKey: bearer_token
+  transferMode: globus
   scratchBase: "/pscratch/sd/a/alice/vk-provider-nersc"
   globusCredentialSecretName: globus-client
   globusCredentialSecretKey: ""
